@@ -1,0 +1,116 @@
+# Trạng thái dự án & phân quyền 4 vai trò
+
+**schema_version:** `1.0.0`  
+**Nguồn sự thật runtime:** `project_state.json` (xem `planning/contract.md`)  
+**Nguồn sự thật task:** bảng dưới + [`planning/task.md`](task.md) (không dùng `planning/tasks.md`).
+
+---
+
+## 1. Phân quyền đọc/ghi theo vai trò
+
+| Đường dẫn | Plan | Code | Test | Review |
+|-----------|------|------|------|--------|
+| `planning/spec.md` | RW | R (cấm W) | R (cấm W) | R |
+| `planning/contract.md` | RW | R (cấm W) | R (cấm W) | R |
+| `planning/state.md` | RW | W *chỉ* cột task status qua hook | W *chỉ* kết quả test qua hook | W nhận xét review |
+| `planning/task.md` | RW | R | R | R |
+| `skills/AGENT_SKILLS.md` | RW | R | R | R |
+| `hooks/WORKFLOW_HOOKS.md` | RW | R | R | R |
+| `hooks/scripts/**` | RW | R | R | R |
+| Source ứng dụng (`src/**`, v.v.) | R | RW theo `allowed_files` của task | R + file test | R |
+| Test (`tests/**`) | R | RW nếu task cho phép | RW | R |
+| `api_config.json` runtime | R | RW (không raw secret) | RW mock `secret_ref` | R |
+| `story_bible.json` | R | RW | RW fixture | R |
+| `project_state.json` | R | RW | RW fixture | R |
+| `chat_intent_payload.json` | R | RW | RW fixture | R |
+| `.env` / secret store | — | resolve only | mock only | — |
+
+Hook chặn Code/Test ghi `planning/spec.md` và `planning/contract.md`. Chỉ Plan (trưởng nhóm) và script `hooks/scripts/update_state.py` được đổi cột `task_status`. Chi tiết: `hooks/WORKFLOW_HOOKS.md`.
+
+Mỗi TASK chỉ được sửa đúng `allowed_files` trong `planning/task.md`. Ghi `project_state.json` / `story_bible.json` / `api_config.json` phải atomic write, không raw secret.
+
+---
+
+## 2. Vòng đời task
+
+Trạng thái task (`task_status`):
+
+`todo` → `in_progress` → `code_done` → `testing` → `test_passed` | `test_failed` → `in_review` → `changes_requested` | `approved` → `done` | `blocked`
+
+| Từ | Đến | Ai được chuyển | Điều kiện |
+|----|-----|-----------------|-----------|
+| `todo` | `in_progress` | Code | Nhận TASK-xx, nằm trong `allowed_files` |
+| `in_progress` | `code_done` | Code | Diff chỉ trong `allowed_files`; schema không vỡ |
+| `code_done` | `testing` | Test | `TEST_MODE=enforce`; module đã có code |
+| `todo` / `in_progress` | (không `testing`) | Test | `TEST_MODE=skip` nếu chưa có code — không fail giả |
+| `testing` | `test_passed` | Test | Mọi AC của task pass; **cấm** sửa test để lách |
+| `testing` | `test_failed` | Test | Có fail; ghi lý do; tăng `fix_loop_count` |
+| `test_failed` | `in_progress` | Code | Sửa **code** theo fail; `fix_loop_count` < 3 |
+| `test_passed` | `in_review` | Review | Hàng đợi review |
+| `in_review` | `changes_requested` | Review | Có `blocker` hoặc `major`; tăng `fix_loop_count` |
+| `changes_requested` | `in_progress` | Code | Sửa findings; `fix_loop_count` < 3 |
+| `in_review` | `approved` | Review | Không blocker/major |
+| `approved` | `done` | Plan | Đóng task |
+| `test_failed` / `changes_requested` | `blocked` | Plan hoặc Test | `fix_loop_count` ≥ 3; ghi lý do, dừng lặp |
+
+Cấm nhảy cóc (ví dụ `in_progress` → `done`). Tối đa **3 vòng** sửa Code–Test–Review mỗi task.
+
+**Test làm trọng tài:** các case bất biến (chương `> 1500` từ, checkpoint 429/credit/mạng, preview 27–33s, guardrail, leak secret) không được làm yếu. Test đỏ → sửa code.
+
+---
+
+## 3. Trạng thái runtime dự án nội dung (`project_state.status`)
+
+| status | Ý nghĩa |
+|--------|---------|
+| `draft` | Project mới, chưa wizard |
+| `wizard` | Đang bước 1–4 |
+| `awaiting_api_config` | Thiếu provider/secret; `open_config_ui` = true |
+| `generating` | Writer / memory / media / tts full |
+| `awaiting_voice_preview` | Chờ nghe thử 30s; `preview_accepted` = false |
+| `paused_checkpoint` | 429 / credit / mạng; resume_from đã set |
+| `publishing` | Guardrails + đăng/hẹn lịch |
+| `completed` | Hoàn tất xuất bản hoặc pipeline media theo mục tiêu user |
+| `failed` | Lỗi không resume được (ví dụ `failed_short` hết expand) |
+
+Chuyển hợp lệ (rút gọn):
+
+- `draft` → `wizard`
+- `wizard` → `awaiting_api_config` | `awaiting_voice_preview` | `generating`
+- `awaiting_api_config` → `wizard` | `generating` | `awaiting_voice_preview`
+- `generating` → `paused_checkpoint` | `awaiting_voice_preview` | `publishing` | `failed` (`failed_short` sau 3 lần expand: `failed`; cấm `publishing` nếu còn chương chưa `word_count` > 1500)
+- `paused_checkpoint` → `generating` | `awaiting_api_config` | `publishing`
+- `awaiting_voice_preview` → `generating` | `wizard`
+- `publishing` → `completed` | `failed` | `paused_checkpoint`
+- `failed` → `generating` | `wizard` (sau chat fix)
+
+---
+
+## 4. Bảng theo dõi task (cập nhật khi làm việc)
+
+| Task | Mục tiêu ngắn | task_status | Role đang giữ | Ghi chú |
+|------|----------------|-------------|----------------|---------|
+| TASK-01 | API config 4 nhóm + secret_ref | todo | — | |
+| TASK-02 | Checkpoint HTTP 429 / credit / network | todo | — | |
+| TASK-03 | Wizard bước 1–2 + genres `+` | todo | — | |
+| TASK-04 | Writer + expand > 1500 từ | todo | — | |
+| TASK-05 | Memory Sub-Agent → story_bible | todo | — | |
+| TASK-06 | Media format + appearance lock | todo | — | |
+| TASK-07 | Voice preview 30s | todo | — | |
+| TASK-08 | Kênh MXH + nút `+` | todo | — | |
+| TASK-09 | Platform Safety Guardrails | todo | — | |
+| TASK-10 | Floating Assistant + orchestrator | todo | — | |
+| TASK-11 | Hook bảo vệ spec/contract + leak | todo | — | |
+| TASK-12 | Đồng bộ schema end-to-end | todo | — | |
+
+Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** sửa tay file này; gọi `hooks/scripts/update_state.py`. `fix_loop_count` ghi ở cột Ghi chú (`loop=n`).
+
+---
+
+## 5. Nhật ký chuyển trạng thái
+
+| Thời điểm (ISO) | Task | Từ | Đến | Role | Ghi chú |
+|-----------------|------|----|-----|------|---------|
+| 2026-12-12T08:00:00Z | — | — | — | Plan | Khởi tạo bộ tài liệu nền tảng `1.0.0` |
+| 2026-12-12T15:00:00Z | — | — | — | Plan | Rà soát spec: dây chuyền Orchestrator (`stale`/`needs_recheck`), voice preview 30s trim, guardrails `min_interval_minutes` + job `draft`/`needs_review`/`blocked`; đồng bộ field thiếu vào contract |
+| 2026-12-12T15:10:00Z | — | — | — | Plan | Siết vận hành: nguồn task = `planning/task.md`; test trọng tài + max 3 vòng → `blocked`; atomic write; prompt injection; `failed_short` chặn tts/publish; TASK-09 AC interval/review; TASK-01 chốt file |
