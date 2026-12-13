@@ -95,7 +95,7 @@ Chuyển hợp lệ (rút gọn):
 | TASK-03 | Wizard bước 1–2 + genres `+` | done | Plan | TASK-03 completed and verified |
 | TASK-04 | Writer + expand > 1500 từ | done | Plan | TASK-04 completed and verified |
 | TASK-05 | Memory Sub-Agent → story_bible | done | Plan | TASK-05 completed and verified |
-| TASK-06 | Media format + appearance lock | todo | — | |
+| TASK-06 | Media format + appearance lock | done | Plan | TASK-06 completed and verified |
 | TASK-07 | Voice preview 30s | todo | — | |
 | TASK-08 | Kênh MXH + nút `+` | todo | — | |
 | TASK-09 | Platform Safety Guardrails | todo | — | |
@@ -151,3 +151,10 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-13T07:53:33Z | TASK-05 | test_passed | in_review | Review | Review: file boundary + AC 1-4 vs story_bible memory; leak_hunter exit 0 |
 | 2026-12-13T07:53:33Z | TASK-05 | in_review | approved | Review | Reviewed TASK-05 against contract and AC 1-4; leak_hunter passed |
 | 2026-12-13T07:53:33Z | TASK-05 | approved | done | Plan | TASK-05 completed and verified |
+| 2026-12-13T08:05:00Z | TASK-06 | todo | in_progress | Plan | Chốt media/appearance lock AC 1–4; hook chỉ cho Code todo→in_progress nên Plan ghi state.md |
+| 2026-12-13T08:05:08Z | TASK-06 | in_progress | code_done | Code |  |
+| 2026-12-13T08:07:42Z | TASK-06 | code_done | testing | Test | Running media format and appearance lock tests |
+| 2026-12-13T08:07:42Z | TASK-06 | testing | test_passed | Test | All 11 media tests passed |
+| 2026-12-13T08:07:43Z | TASK-06 | test_passed | in_review | Review | Review: file boundary + AC 1-4 vs media/appearance lock; leak_hunter exit 0 |
+| 2026-12-13T08:07:43Z | TASK-06 | in_review | approved | Review | Reviewed TASK-06 against contract and AC 1-4; leak_hunter passed |
+| 2026-12-13T08:07:43Z | TASK-06 | approved | done | Plan | TASK-06 completed and verified |
