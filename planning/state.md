@@ -91,7 +91,7 @@ Chuyển hợp lệ (rút gọn):
 | Task | Mục tiêu ngắn | task_status | Role đang giữ | Ghi chú |
 |------|----------------|-------------|----------------|---------|
 | TASK-01 | API config 4 nhóm + secret_ref | done | Plan | TASK-01 completed and verified |
-| TASK-02 | Checkpoint HTTP 429 / credit / network | todo | — | |
+| TASK-02 | Checkpoint HTTP 429 / credit / network | done | Plan | TASK-02 completed and verified |
 | TASK-03 | Wizard bước 1–2 + genres `+` | todo | — | |
 | TASK-04 | Writer + expand > 1500 từ | todo | — | |
 | TASK-05 | Memory Sub-Agent → story_bible | todo | — | |
@@ -123,3 +123,10 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-13T01:47:00Z | TASK-01 | test_passed | in_review | Review | Review: file boundary + AC 1-6 vs contract section 1; leak_hunter exit 0 |
 | 2026-12-13T01:47:01Z | TASK-01 | in_review | approved | Review | Reviewed TASK-01 against contract section 1 and passed leak_hunter |
 | 2026-12-13T01:47:01Z | TASK-01 | approved | done | Plan | TASK-01 completed and verified |
+| 2026-12-13T07:06:00Z | TASK-02 | todo | in_progress | Plan | Chốt checkpoint AC 1–5; hook chỉ cho Code todo→in_progress nên Plan ghi state.md |
+| 2026-12-13T07:15:30Z | TASK-02 | in_progress | code_done | Code | Implemented checkpoint, provider fallback errors, resume logic, and unit tests for TASK-02 |
+| 2026-12-13T07:16:42Z | TASK-02 | code_done | testing | Test | Running test suite on TASK-02 |
+| 2026-12-13T07:18:54Z | TASK-02 | testing | test_passed | Test | All 7 checkpoint tests passed |
+| 2026-12-13T07:18:54Z | TASK-02 | test_passed | in_review | Review | Review: file boundary + AC 1-5 vs contract checkpoint; leak_hunter exit 0 |
+| 2026-12-13T07:18:55Z | TASK-02 | in_review | approved | Review | Reviewed TASK-02 against contract and AC 1-5; leak_hunter passed |
+| 2026-12-13T07:18:55Z | TASK-02 | approved | done | Plan | TASK-02 completed and verified |
