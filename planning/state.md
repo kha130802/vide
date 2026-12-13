@@ -96,7 +96,7 @@ Chuyển hợp lệ (rút gọn):
 | TASK-04 | Writer + expand > 1500 từ | done | Plan | TASK-04 completed and verified |
 | TASK-05 | Memory Sub-Agent → story_bible | done | Plan | TASK-05 completed and verified |
 | TASK-06 | Media format + appearance lock | done | Plan | TASK-06 completed and verified |
-| TASK-07 | Voice preview 30s | todo | — | |
+| TASK-07 | Voice preview 30s | done | Plan | TASK-07 completed and verified |
 | TASK-08 | Kênh MXH + nút `+` | todo | — | |
 | TASK-09 | Platform Safety Guardrails | todo | — | |
 | TASK-10 | Floating Assistant + orchestrator | todo | — | |
@@ -158,3 +158,10 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-13T08:07:43Z | TASK-06 | test_passed | in_review | Review | Review: file boundary + AC 1-4 vs media/appearance lock; leak_hunter exit 0 |
 | 2026-12-13T08:07:43Z | TASK-06 | in_review | approved | Review | Reviewed TASK-06 against contract and AC 1-4; leak_hunter passed |
 | 2026-12-13T08:07:43Z | TASK-06 | approved | done | Plan | TASK-06 completed and verified |
+| 2026-12-13T08:20:00Z | TASK-07 | todo | in_progress | Plan | Chốt TTS voice preview AC 1–5; hook chỉ cho Code todo→in_progress nên Plan ghi state.md |
+| 2026-12-13T08:19:48Z | TASK-07 | in_progress | code_done | Code | Implemented 30s TTS voice preview, acceptance gate, step 4 state flow, and tests |
+| 2026-12-13T08:21:25Z | TASK-07 | code_done | testing | Test | Running TTS voice preview tests |
+| 2026-12-13T08:21:25Z | TASK-07 | testing | test_passed | Test | All 15 TTS voice preview tests passed |
+| 2026-12-13T08:21:25Z | TASK-07 | test_passed | in_review | Review | Review: file boundary + AC 1-5 vs TTS voice preview; leak_hunter exit 0 |
+| 2026-12-13T08:21:25Z | TASK-07 | in_review | approved | Review | Reviewed TASK-07 against contract and AC 1-5; leak_hunter passed |
+| 2026-12-13T08:21:25Z | TASK-07 | approved | done | Plan | TASK-07 completed and verified |
