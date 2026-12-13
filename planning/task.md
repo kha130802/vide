@@ -237,9 +237,10 @@ Hằng số bắt buộc trong mọi AC liên quan chương/giọng:
 5. `block_on_copyright_risk` → `copyright_risk`, `blocked`.
 6. `scheduled` bắt buộc `scheduled_at`.
 7. `immediate` chỉ khi guardrails pass hoàn toàn; **cấm** `immediate` nếu job `status` ∈ {`draft`, `needs_review`, `blocked`}.
-8. `now < last_published_at + min_interval_minutes` (max giữa channel và `platform_rules`) → `reason_code` = `min_interval_violation`, `status` = `blocked`.
-9. Cảnh báo chưa đủ `block_on_*` → `status` = `needs_review`, `reason_code` = `guardrail_warning`; không tự `queued`/`published`.
-10. Job soạn thảo chưa gửi duyệt → `status` = `draft`.
+8. `now < last_published_at + min_interval_minutes` (max giữa `channels[].min_interval_minutes` và `platform_rules[].min_interval_minutes`) → `reason_code` = `min_interval_violation`, job `status` = `blocked`; cấm `queued`/`published`.
+9. Cảnh báo chưa đủ `block_on_*` → job `status` = `needs_review`, `reason_code` = `guardrail_warning`; không tự `queued`/`published`.
+10. Job soạn thảo chưa gửi duyệt → job `status` = `draft` (không nhầm với `project_state.status` = `draft`).
+11. Không `immediate` khi job ∈ {`draft`, `needs_review`, `blocked`}.
 
 ---
 

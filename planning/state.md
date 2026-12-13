@@ -2,7 +2,7 @@
 
 **schema_version:** `1.0.0`  
 **Nguồn sự thật runtime:** `project_state.json` (xem `planning/contract.md`)  
-**Nguồn sự thật task:** bảng dưới + [`planning/task.md`](task.md) (không dùng `planning/tasks.md`).
+**Nguồn sự thật task:** bảng dưới + [`planning/task.md`](task.md).
 
 ---
 
@@ -114,3 +114,5 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-12T08:00:00Z | — | — | — | Plan | Khởi tạo bộ tài liệu nền tảng `1.0.0` |
 | 2026-12-12T15:00:00Z | — | — | — | Plan | Rà soát spec: dây chuyền Orchestrator (`stale`/`needs_recheck`), voice preview 30s trim, guardrails `min_interval_minutes` + job `draft`/`needs_review`/`blocked`; đồng bộ field thiếu vào contract |
 | 2026-12-12T15:10:00Z | — | — | — | Plan | Siết vận hành: nguồn task = `planning/task.md`; test trọng tài + max 3 vòng → `blocked`; atomic write; prompt injection; `failed_short` chặn tts/publish; TASK-09 AC interval/review; TASK-01 chốt file |
+| 2026-12-13T01:10:00Z | — | — | — | Plan | Đồng bộ `.claude/settings.json` + agents Plan/Code/Test/Review/leak-hunter với planning; Python `.venv/Scripts/python.exe` |
+| 2026-12-13T01:20:00Z | — | — | — | Plan | Chốt pre-TASK-01: bỏ tham chiếu `tasks.md`; siết Code/`tests/**`; Windows `.venv\\Scripts\\python.exe`; `task_status` gồm `blocked` khi `fix_loop_count >= 3` |

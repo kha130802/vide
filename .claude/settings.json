@@ -1,0 +1,91 @@
+{
+  "schema_version": "1.0.0",
+  "project_name": "vide-ai-publish",
+  "python": {
+    "interpreter": ".venv/Scripts/python.exe",
+    "interpreter_windows": ".venv\\Scripts\\python.exe",
+    "hooks_runner": ".venv/Scripts/python.exe",
+    "note": "Windows: dùng .venv\\Scripts\\python.exe (backslash). POSIX-style .venv/Scripts/python.exe cũng hợp lệ trên Win32."
+  },
+  "env": {
+    "DSH_ROLE": "Plan",
+    "TEST_MODE": "skip"
+  },
+  "planning": {
+    "spec": "planning/spec.md",
+    "contract": "planning/contract.md",
+    "state": "planning/state.md",
+    "task": "planning/task.md",
+    "skills": "skills/AGENT_SKILLS.md",
+    "hooks": "hooks/WORKFLOW_HOOKS.md"
+  },
+  "protected_files": [
+    "planning/spec.md",
+    "planning/contract.md",
+    "planning/task.md"
+  ],
+  "state_update_script": "hooks/scripts/update_state.py",
+  "leak_hunter_script": "hooks/scripts/leak_hunter.py",
+  "protect_planning_script": "hooks/scripts/protect_planning.py",
+  "constants": {
+    "MIN_CHAPTER_WORD_COUNT": 1501,
+    "CHAPTER_WORD_FAIL_THRESHOLD": 1500,
+    "VOICE_PREVIEW_DURATION_SECONDS": 30,
+    "VOICE_PREVIEW_TOLERANCE_SECONDS": 3,
+    "VOICE_PREVIEW_DURATION_MIN": 27,
+    "VOICE_PREVIEW_DURATION_MAX": 33,
+    "expand_attempts_max": 3,
+    "fix_loop_max": 3,
+    "orchestrator_confidence_min": 0.5
+  },
+  "capability_groups": ["llm", "image_video", "tts", "assistant_chat"],
+  "source_type": ["official", "third_party_gateway"],
+  "secret_ref": {
+    "pattern": "^(env:[A-Z][A-Z0-9_]*|secretstore:[A-Za-z0-9._-]+)$",
+    "prefixes": ["env:", "secretstore:"],
+    "forbid_raw": true
+  },
+  "project_state_status": [
+    "draft",
+    "wizard",
+    "awaiting_api_config",
+    "generating",
+    "awaiting_voice_preview",
+    "paused_checkpoint",
+    "publishing",
+    "completed",
+    "failed"
+  ],
+  "task_status": [
+    "todo",
+    "in_progress",
+    "code_done",
+    "testing",
+    "test_passed",
+    "test_failed",
+    "in_review",
+    "changes_requested",
+    "approved",
+    "done",
+    "blocked"
+  ],
+  "roles": ["Plan", "Code", "Test", "Review"],
+  "agents": {
+    "plan": ".claude/agents/plan.md",
+    "code": ".claude/agents/code.md",
+    "test": ".claude/agents/test.md",
+    "review": ".claude/agents/review.md",
+    "leak-hunter": ".claude/agents/leak-hunter.md"
+  },
+  "test_as_arbiter": true,
+  "test_mode": {
+    "skip": "task_status in todo|in_progress and module has no code",
+    "enforce": "task_status is testing or later acceptance"
+  },
+  "hooks": {
+    "pre-commit": [
+      "hooks/scripts/protect_planning.py",
+      "hooks/scripts/leak_hunter.py"
+    ]
+  }
+}
