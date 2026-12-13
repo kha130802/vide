@@ -1,0 +1,67 @@
+"""Chapter expansion checks; model invocation is injected by the caller."""
+from __future__ import annotations
+
+from collections import Counter
+from typing import Any, Callable, Mapping
+
+from ..wordcount import CHAPTER_WORD_FAIL_THRESHOLD, MIN_CHAPTER_WORD_COUNT, count_words
+
+EXPAND_ATTEMPTS_MAX = 3
+
+
+class ExpansionRejectedError(ValueError):
+    """Expansion did not add meaningful, non-repeated content."""
+
+
+def _sentences(text: str) -> list[str]:
+    return [part.strip() for part in text.replace("!", ".").replace("?", ".").split(".") if part.strip()]
+
+
+def _validate_expansion(previous: str, candidate: str) -> None:
+    if not isinstance(candidate, str) or not candidate.strip():
+        raise ExpansionRejectedError("expanded chapter body is empty")
+    prior = Counter(sentence.casefold() for sentence in _sentences(previous))
+    expanded = Counter(sentence.casefold() for sentence in _sentences(candidate))
+    if expanded and all(sentence in prior for sentence in expanded):
+        raise ExpansionRejectedError("expansion only repeats existing sentences")
+    if count_words(candidate) <= count_words(previous):
+        raise ExpansionRejectedError("expansion did not add meaningful content")
+
+
+def expand_chapter(
+    chapter: dict[str, Any],
+    story_bible: Mapping[str, Any],
+    expander: Callable[[str, Mapping[str, Any], int], str],
+) -> dict[str, Any]:
+    """Expand chapter to threshold, with no more than three provider attempts.
+
+    The callback receives existing body, story-bible data, and 1-based attempt.
+    Inputs are passed as values so callers can place them in untrusted-data
+    delimiters rather than interpolate them into system instructions.
+    """
+    if chapter.get("status") == "completed":
+        return chapter
+    body = chapter.get("body", "")
+    if not isinstance(body, str):
+        raise ValueError("chapter body must be text")
+    count = count_words(body)
+    chapter["word_count"] = count
+    if count > CHAPTER_WORD_FAIL_THRESHOLD:
+        chapter.update(status="completed", expand_attempts=0)
+        return chapter
+
+    attempts = chapter.get("expand_attempts", 0)
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or not 0 <= attempts <= EXPAND_ATTEMPTS_MAX:
+        raise ValueError("expand_attempts must be an integer from 0 to 3")
+    while count <= CHAPTER_WORD_FAIL_THRESHOLD and attempts < EXPAND_ATTEMPTS_MAX:
+        attempts += 1
+        candidate = expander(body, story_bible, attempts)
+        _validate_expansion(body, candidate)
+        body = candidate
+        count = count_words(body)
+        chapter.update(body=body, word_count=count, status="expanding", expand_attempts=attempts)
+    if count >= MIN_CHAPTER_WORD_COUNT:
+        chapter.update(status="completed", word_count=count, expand_attempts=attempts)
+    else:
+        chapter.update(status="failed_short", word_count=count, expand_attempts=attempts)
+    return chapter

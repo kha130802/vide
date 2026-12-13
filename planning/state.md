@@ -93,8 +93,8 @@ Chuyển hợp lệ (rút gọn):
 | TASK-01 | API config 4 nhóm + secret_ref | done | Plan | TASK-01 completed and verified |
 | TASK-02 | Checkpoint HTTP 429 / credit / network | done | Plan | TASK-02 completed and verified |
 | TASK-03 | Wizard bước 1–2 + genres `+` | done | Plan | TASK-03 completed and verified |
-| TASK-04 | Writer + expand > 1500 từ | todo | — | |
-| TASK-05 | Memory Sub-Agent → story_bible | todo | — | |
+| TASK-04 | Writer + expand > 1500 từ | done | Plan | TASK-04 completed and verified |
+| TASK-05 | Memory Sub-Agent → story_bible | done | Plan | TASK-05 completed and verified |
 | TASK-06 | Media format + appearance lock | todo | — | |
 | TASK-07 | Voice preview 30s | todo | — | |
 | TASK-08 | Kênh MXH + nút `+` | todo | — | |
@@ -137,3 +137,17 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-13T07:31:52Z | TASK-03 | test_passed | in_review | Review | Review: file boundary + AC 1-4 vs wizard/story_bible; leak_hunter exit 0 |
 | 2026-12-13T07:31:52Z | TASK-03 | in_review | approved | Review | Reviewed TASK-03 against contract and AC 1-4; leak_hunter passed |
 | 2026-12-13T07:31:52Z | TASK-03 | approved | done | Plan | TASK-03 completed and verified |
+| 2026-12-13T07:40:00Z | TASK-04 | todo | in_progress | Plan | Chốt writer/expand AC 1–7; hook chỉ cho Code todo→in_progress nên Plan ghi state.md |
+| 2026-12-13T07:42:15Z | TASK-04 | in_progress | code_done | Code | Implemented writer agent, wordcount threshold/expand loop, pipeline guard, atomic state write, and tests |
+| 2026-12-13T07:44:04Z | TASK-04 | code_done | testing | Test | Running writer and wordcount test suite |
+| 2026-12-13T07:44:04Z | TASK-04 | testing | test_passed | Test | All 9 agent tests passed |
+| 2026-12-13T07:44:05Z | TASK-04 | test_passed | in_review | Review | Review: file boundary + AC 1-7 vs writer/expand; leak_hunter exit 0 |
+| 2026-12-13T07:44:05Z | TASK-04 | in_review | approved | Review | Reviewed TASK-04 against contract and AC 1-7; leak_hunter passed |
+| 2026-12-13T07:44:06Z | TASK-04 | approved | done | Plan | TASK-04 completed and verified |
+| 2026-12-13T07:50:00Z | TASK-05 | todo | in_progress | Plan | Chốt memory/summary AC 1–4; hook chỉ cho Code todo→in_progress nên Plan ghi state.md |
+| 2026-12-13T07:52:40Z | TASK-05 | in_progress | code_done | Code | Implemented memory/story_bible updater, atomic bible writer, and tests |
+| 2026-12-13T07:53:33Z | TASK-05 | code_done | testing | Test | Running memory bible test suite |
+| 2026-12-13T07:53:33Z | TASK-05 | testing | test_passed | Test | All 7 memory bible tests passed |
+| 2026-12-13T07:53:33Z | TASK-05 | test_passed | in_review | Review | Review: file boundary + AC 1-4 vs story_bible memory; leak_hunter exit 0 |
+| 2026-12-13T07:53:33Z | TASK-05 | in_review | approved | Review | Reviewed TASK-05 against contract and AC 1-4; leak_hunter passed |
+| 2026-12-13T07:53:33Z | TASK-05 | approved | done | Plan | TASK-05 completed and verified |
