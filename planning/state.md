@@ -97,7 +97,7 @@ Chuyển hợp lệ (rút gọn):
 | TASK-05 | Memory Sub-Agent → story_bible | done | Plan | TASK-05 completed and verified |
 | TASK-06 | Media format + appearance lock | done | Plan | TASK-06 completed and verified |
 | TASK-07 | Voice preview 30s | done | Plan | TASK-07 completed and verified |
-| TASK-08 | Kênh MXH + nút `+` | todo | — | |
+| TASK-08 | Kênh MXH + nút `+` | done | Plan | TASK-08 completed and verified |
 | TASK-09 | Platform Safety Guardrails | todo | — | |
 | TASK-10 | Floating Assistant + orchestrator | todo | — | |
 | TASK-11 | Hook bảo vệ spec/contract + leak | todo | — | |
@@ -165,3 +165,10 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-13T08:21:25Z | TASK-07 | test_passed | in_review | Review | Review: file boundary + AC 1-5 vs TTS voice preview; leak_hunter exit 0 |
 | 2026-12-13T08:21:25Z | TASK-07 | in_review | approved | Review | Reviewed TASK-07 against contract and AC 1-5; leak_hunter passed |
 | 2026-12-13T08:21:25Z | TASK-07 | approved | done | Plan | TASK-07 completed and verified |
+| 2026-12-13T08:30:00Z | TASK-08 | todo | in_progress | Plan | Chốt kênh MXH AC 1–4; hook chỉ cho Code todo→in_progress nên Plan ghi state.md |
+| 2026-12-13T08:37:45Z | TASK-08 | in_progress | code_done | Code | Implemented channels management, step 5 transition gate, atomic persistence, and tests |
+| 2026-12-13T08:41:00Z | TASK-08 | code_done | testing | Test | Running channels management and step 5 tests |
+| 2026-12-13T08:41:01Z | TASK-08 | testing | test_passed | Test | All 30 channel tests passed |
+| 2026-12-13T08:41:01Z | TASK-08 | test_passed | in_review | Review | Review: file boundary + AC 1-4 vs channels/step 5; leak_hunter exit 0 |
+| 2026-12-13T08:41:01Z | TASK-08 | in_review | approved | Review | Reviewed TASK-08 against contract and AC 1-4; leak_hunter passed |
+| 2026-12-13T08:41:01Z | TASK-08 | approved | done | Plan | TASK-08 completed and verified |
