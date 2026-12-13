@@ -98,7 +98,7 @@ Chuyển hợp lệ (rút gọn):
 | TASK-06 | Media format + appearance lock | done | Plan | TASK-06 completed and verified |
 | TASK-07 | Voice preview 30s | done | Plan | TASK-07 completed and verified |
 | TASK-08 | Kênh MXH + nút `+` | done | Plan | TASK-08 completed and verified |
-| TASK-09 | Platform Safety Guardrails | todo | — | |
+| TASK-09 | Platform Safety Guardrails | done | Plan | TASK-09 completed and verified |
 | TASK-10 | Floating Assistant + orchestrator | todo | — | |
 | TASK-11 | Hook bảo vệ spec/contract + leak | todo | — | |
 | TASK-12 | Đồng bộ schema end-to-end | todo | — | |
@@ -172,3 +172,10 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-13T08:41:01Z | TASK-08 | test_passed | in_review | Review | Review: file boundary + AC 1-4 vs channels/step 5; leak_hunter exit 0 |
 | 2026-12-13T08:41:01Z | TASK-08 | in_review | approved | Review | Reviewed TASK-08 against contract and AC 1-4; leak_hunter passed |
 | 2026-12-13T08:41:01Z | TASK-08 | approved | done | Plan | TASK-08 completed and verified |
+| 2026-12-13T08:44:26Z | TASK-09 | todo | in_progress | Plan | Chốt guardrails AC 1–11; hook chỉ cho Code todo→in_progress nên Plan ghi state.md |
+| 2026-12-13T08:55:42Z | TASK-09 | in_progress | code_done | Code | Implemented platform safety guardrails, publish/schedule job states, atomic persistence, and tests |
+| 2026-12-13T08:56:29Z | TASK-09 | code_done | testing | Test | Running platform safety guardrails and publish/schedule tests |
+| 2026-12-13T08:56:29Z | TASK-09 | testing | test_passed | Test | All 14 guardrails tests passed |
+| 2026-12-13T08:56:30Z | TASK-09 | test_passed | in_review | Review | Review: file boundary + AC 1-11 vs guardrails/jobs; leak_hunter exit 0 |
+| 2026-12-13T08:56:31Z | TASK-09 | in_review | approved | Review | Reviewed TASK-09 against contract, spec, and AC 1-11; leak_hunter passed |
+| 2026-12-13T08:56:31Z | TASK-09 | approved | done | Plan | TASK-09 completed and verified |
