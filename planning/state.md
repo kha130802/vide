@@ -92,7 +92,7 @@ Chuyển hợp lệ (rút gọn):
 |------|----------------|-------------|----------------|---------|
 | TASK-01 | API config 4 nhóm + secret_ref | done | Plan | TASK-01 completed and verified |
 | TASK-02 | Checkpoint HTTP 429 / credit / network | done | Plan | TASK-02 completed and verified |
-| TASK-03 | Wizard bước 1–2 + genres `+` | todo | — | |
+| TASK-03 | Wizard bước 1–2 + genres `+` | done | Plan | TASK-03 completed and verified |
 | TASK-04 | Writer + expand > 1500 từ | todo | — | |
 | TASK-05 | Memory Sub-Agent → story_bible | todo | — | |
 | TASK-06 | Media format + appearance lock | todo | — | |
@@ -130,3 +130,10 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-13T07:18:54Z | TASK-02 | test_passed | in_review | Review | Review: file boundary + AC 1-5 vs contract checkpoint; leak_hunter exit 0 |
 | 2026-12-13T07:18:55Z | TASK-02 | in_review | approved | Review | Reviewed TASK-02 against contract and AC 1-5; leak_hunter passed |
 | 2026-12-13T07:18:55Z | TASK-02 | approved | done | Plan | TASK-02 completed and verified |
+| 2026-12-13T07:22:00Z | TASK-03 | todo | in_progress | Plan | Chốt wizard bước 1–2 AC 1–4; hook chỉ cho Code todo→in_progress nên Plan ghi state.md |
+| 2026-12-13T07:28:12Z | TASK-03 | in_progress | code_done | Code | Implemented wizard steps 1-2, genre multi-select and plus action, chapter_count sync, and unit tests |
+| 2026-12-13T07:29:36Z | TASK-03 | code_done | testing | Test | Running wizard steps 1-2 test suite |
+| 2026-12-13T07:31:52Z | TASK-03 | testing | test_passed | Test | All wizard steps 1-2 tests passed |
+| 2026-12-13T07:31:52Z | TASK-03 | test_passed | in_review | Review | Review: file boundary + AC 1-4 vs wizard/story_bible; leak_hunter exit 0 |
+| 2026-12-13T07:31:52Z | TASK-03 | in_review | approved | Review | Reviewed TASK-03 against contract and AC 1-4; leak_hunter passed |
+| 2026-12-13T07:31:52Z | TASK-03 | approved | done | Plan | TASK-03 completed and verified |
