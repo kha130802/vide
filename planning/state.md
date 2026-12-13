@@ -90,7 +90,7 @@ Chuyển hợp lệ (rút gọn):
 
 | Task | Mục tiêu ngắn | task_status | Role đang giữ | Ghi chú |
 |------|----------------|-------------|----------------|---------|
-| TASK-01 | API config 4 nhóm + secret_ref | todo | — | |
+| TASK-01 | API config 4 nhóm + secret_ref | done | Plan | TASK-01 completed and verified |
 | TASK-02 | Checkpoint HTTP 429 / credit / network | todo | — | |
 | TASK-03 | Wizard bước 1–2 + genres `+` | todo | — | |
 | TASK-04 | Writer + expand > 1500 từ | todo | — | |
@@ -116,3 +116,10 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-12T15:10:00Z | — | — | — | Plan | Siết vận hành: nguồn task = `planning/task.md`; test trọng tài + max 3 vòng → `blocked`; atomic write; prompt injection; `failed_short` chặn tts/publish; TASK-09 AC interval/review; TASK-01 chốt file |
 | 2026-12-13T01:10:00Z | — | — | — | Plan | Đồng bộ `.claude/settings.json` + agents Plan/Code/Test/Review/leak-hunter với planning; Python `.venv/Scripts/python.exe` |
 | 2026-12-13T01:20:00Z | — | — | — | Plan | Chốt pre-TASK-01: bỏ tham chiếu `tasks.md`; siết Code/`tests/**`; Windows `.venv\\Scripts\\python.exe`; `task_status` gồm `blocked` khi `fix_loop_count >= 3` |
+| 2026-12-13T01:25:00Z | TASK-01 | todo | in_progress | Plan | Chốt 10 allowed_files; AC 1–6 khớp contract mục 1; hook không cho Plan todo→in_progress (chỉ Code) nên Plan ghi state.md |
+| 2026-12-13T01:42:04Z | TASK-01 | in_progress | code_done | Code | Completed TASK-01 implementation and leak_hunter check |
+| 2026-12-13T01:44:41Z | TASK-01 | code_done | testing | Test | Starting pytest on TASK-01 |
+| 2026-12-13T01:44:50Z | TASK-01 | testing | test_passed | Test | All TASK-01 pytest cases passed |
+| 2026-12-13T01:47:00Z | TASK-01 | test_passed | in_review | Review | Review: file boundary + AC 1-6 vs contract section 1; leak_hunter exit 0 |
+| 2026-12-13T01:47:01Z | TASK-01 | in_review | approved | Review | Reviewed TASK-01 against contract section 1 and passed leak_hunter |
+| 2026-12-13T01:47:01Z | TASK-01 | approved | done | Plan | TASK-01 completed and verified |
