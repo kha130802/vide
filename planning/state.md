@@ -101,7 +101,7 @@ Chuyển hợp lệ (rút gọn):
 | TASK-09 | Platform Safety Guardrails | done | Plan | TASK-09 completed and verified |
 | TASK-10 | Floating Assistant + orchestrator | done | Plan | TASK-10 completed and verified |
 | TASK-11 | Hook bảo vệ spec/contract + leak | done | Plan | TASK-11 completed and verified |
-| TASK-12 | Đồng bộ schema end-to-end | in_progress | Code | Plan locked allowed_files and AC 1-4 plan for TASK-12 |
+| TASK-12 | Đồng bộ schema end-to-end | done | Plan | TASK-12 completed and verified |
 
 Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** sửa tay file này; gọi `hooks/scripts/update_state.py`. `fix_loop_count` ghi ở cột Ghi chú (`loop=n`).
 
@@ -200,3 +200,9 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-14T08:33:29Z | TASK-11 | in_review | approved | Review | Approved TASK-11: AC 1-3, pytest, and leak_hunter passed |
 | 2026-12-14T08:33:46Z | TASK-11 | approved | done | Plan | TASK-11 completed and verified |
 | 2026-12-14T08:37:06Z | TASK-12 | todo | in_progress | Code | Plan locked allowed_files and AC 1-4 plan for TASK-12 |
+| 2026-12-14T08:45:37Z | TASK-12 | in_progress | code_done | Code | Implemented fixtures and validators; tests and leak scan passed |
+| 2026-12-14T08:47:45Z | TASK-12 | code_done | testing | Test | Running contract schema tests for TASK-12 |
+| 2026-12-14T08:47:51Z | TASK-12 | testing | test_passed | Test | All contract schema tests passed for TASK-12 |
+| 2026-12-14T08:49:43Z | TASK-12 | test_passed | in_review | Review | Reviewing TASK-12 allowed_files, AC 1-4, pytest, and leak_hunter |
+| 2026-12-14T08:49:44Z | TASK-12 | in_review | approved | Review | Approved TASK-12: AC 1-4, pytest, and leak_hunter passed |
+| 2026-12-14T08:50:27Z | TASK-12 | approved | done | Plan | TASK-12 completed and verified |
