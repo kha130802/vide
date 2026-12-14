@@ -99,7 +99,7 @@ Chuyển hợp lệ (rút gọn):
 | TASK-07 | Voice preview 30s | done | Plan | TASK-07 completed and verified |
 | TASK-08 | Kênh MXH + nút `+` | done | Plan | TASK-08 completed and verified |
 | TASK-09 | Platform Safety Guardrails | done | Plan | TASK-09 completed and verified |
-| TASK-10 | Floating Assistant + orchestrator | todo | — | |
+| TASK-10 | Floating Assistant + orchestrator | done | Plan | TASK-10 completed and verified |
 | TASK-11 | Hook bảo vệ spec/contract + leak | todo | — | |
 | TASK-12 | Đồng bộ schema end-to-end | todo | — | |
 
@@ -179,3 +179,16 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-13T08:56:30Z | TASK-09 | test_passed | in_review | Review | Review: file boundary + AC 1-11 vs guardrails/jobs; leak_hunter exit 0 |
 | 2026-12-13T08:56:31Z | TASK-09 | in_review | approved | Review | Reviewed TASK-09 against contract, spec, and AC 1-11; leak_hunter passed |
 | 2026-12-13T08:56:31Z | TASK-09 | approved | done | Plan | TASK-09 completed and verified |
+| 2026-12-13T14:01:48Z | TASK-10 | todo | in_progress | Code | Accepted TASK-10 with frozen scope and AC 1-7 |
+| 2026-12-13T14:14:24Z | TASK-10 | in_progress | code_done | Code | Implemented Floating Assistant, orchestrator routing, stale/recheck guards, and tests |
+| 2026-12-13T14:17:28Z | TASK-10 | code_done | testing | Test | Running orchestrator and floating assistant tests |
+| 2026-12-13T14:17:28Z | TASK-10 | testing | test_passed | Test | All 22 orchestrator tests passed; pending independent review |
+| 2026-12-13T14:17:29Z | TASK-10 | test_passed | in_review | Review | Reviewing schema, stale assets, payload validation, and assistant integration |
+| 2026-12-13T14:17:29Z | TASK-10 | in_review | changes_requested | Review | loop=1; blocker: schema-invalid root stale_asset_ids and appearance_lock_required; major: rewrite payload rejected by validator, date-only accepted as date-time, no assistant integration or message persistence; leak_hunter exit 0 |
+| 2026-12-13T15:12:52Z | TASK-10 | changes_requested | in_progress | Code | Addressed remaining Review findings; orchestrator tests and leak hunter pass |
+| 2026-12-13T15:12:53Z | TASK-10 | in_progress | code_done | Code | Implemented requested fixes; 28 tests pass and leak hunter exits 0 |
+| 2026-12-14T07:11:02Z | TASK-10 | code_done | testing | Test | Running orchestrator tests after fixing 3 Major findings |
+| 2026-12-14T07:11:05Z | TASK-10 | testing | test_passed | Test | All 29 orchestrator tests passed |
+| 2026-12-14T07:56:16Z | TASK-10 | test_passed | in_review | Review | Reviewing final fixes and 33 passing tests |
+| 2026-12-14T07:56:16Z | TASK-10 | in_review | approved | Review | Approved TASK-10: all ACs, atomic persistence, assistant screens, and leak_hunter passed |
+| 2026-12-14T07:56:16Z | TASK-10 | approved | done | Plan | TASK-10 completed and verified |
