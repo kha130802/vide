@@ -100,8 +100,8 @@ Chuyển hợp lệ (rút gọn):
 | TASK-08 | Kênh MXH + nút `+` | done | Plan | TASK-08 completed and verified |
 | TASK-09 | Platform Safety Guardrails | done | Plan | TASK-09 completed and verified |
 | TASK-10 | Floating Assistant + orchestrator | done | Plan | TASK-10 completed and verified |
-| TASK-11 | Hook bảo vệ spec/contract + leak | todo | — | |
-| TASK-12 | Đồng bộ schema end-to-end | todo | — | |
+| TASK-11 | Hook bảo vệ spec/contract + leak | done | Plan | TASK-11 completed and verified |
+| TASK-12 | Đồng bộ schema end-to-end | in_progress | Code | Plan locked allowed_files and AC 1-4 plan for TASK-12 |
 
 Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** sửa tay file này; gọi `hooks/scripts/update_state.py`. `fix_loop_count` ghi ở cột Ghi chú (`loop=n`).
 
@@ -192,3 +192,11 @@ Cột `task_status` chỉ đổi qua quy trình mục 2. Code/Test **không** s�
 | 2026-12-14T07:56:16Z | TASK-10 | test_passed | in_review | Review | Reviewing final fixes and 33 passing tests |
 | 2026-12-14T07:56:16Z | TASK-10 | in_review | approved | Review | Approved TASK-10: all ACs, atomic persistence, assistant screens, and leak_hunter passed |
 | 2026-12-14T07:56:16Z | TASK-10 | approved | done | Plan | TASK-10 completed and verified |
+| 2026-12-14T07:59:53Z | TASK-11 | todo | in_progress | Plan | Chốt allowed_files & kế hoạch AC 1–3; hook chỉ cho Code todo→in_progress nên Plan ghi state.md |
+| 2026-12-14T08:26:19Z | TASK-11 | in_progress | code_done | Code | Implemented workflow protection, leak scanning, state transitions, and 5 passing hook tests |
+| 2026-12-14T08:31:18Z | TASK-11 | code_done | testing | Test | Running hook tests for TASK-11 |
+| 2026-12-14T08:31:26Z | TASK-11 | testing | test_passed | Test | All 5 hook tests passed |
+| 2026-12-14T08:33:29Z | TASK-11 | test_passed | in_review | Review | Reviewing TASK-11 allowed_files, AC 1-3, pytest, and leak_hunter |
+| 2026-12-14T08:33:29Z | TASK-11 | in_review | approved | Review | Approved TASK-11: AC 1-3, pytest, and leak_hunter passed |
+| 2026-12-14T08:33:46Z | TASK-11 | approved | done | Plan | TASK-11 completed and verified |
+| 2026-12-14T08:37:06Z | TASK-12 | todo | in_progress | Code | Plan locked allowed_files and AC 1-4 plan for TASK-12 |
