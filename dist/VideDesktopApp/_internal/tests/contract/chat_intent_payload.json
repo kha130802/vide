@@ -1,0 +1,9 @@
+{
+  "schema_version": "1.0.0",
+  "conversation_id": "conversation_demo",
+  "project_id": "project_demo",
+  "user_message": "Hãy giúp tôi chỉnh sửa nhân vật Lan.",
+  "created_at": "2026-12-12T08:00:00Z",
+  "intent": {"intent_type": "edit_character", "target_module": "memory", "target_ids": {"chapter_index": 1, "character_id": "char_lan"}, "confidence": 0.92},
+  "routing": {"orchestrator_model_ref": "writer-large", "dispatched": true, "dispatched_agents": ["memory"], "skip_reason": null}
+}

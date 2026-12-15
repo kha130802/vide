@@ -131,7 +131,7 @@ def test_assistant_service_routing_and_mount(tmp_path: Path) -> None:
     assert mount["visible"] is True
     assert mount["position"] == "floating"
     assert mount["screen"] == "wizard"
-    assert mount["model_ref"] == "prov_llm_official:assistant-fast"
+    assert mount["model_ref"] == "prov_llm_official:gpt-6-luna"
 
     conv_file = tmp_path / "assistant_conv.json"
     result = dispatch_assistant_message(
@@ -233,9 +233,12 @@ def test_no_code_screen_navigation_and_genre_model_preview_state() -> None:
 
 def test_official_llm_selection_filter_and_safe_api_save(tmp_path: Path) -> None:
     controller = DesktopAppController()
-    assert controller.select_official_llm("Gemini") == ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"]
-    controller.set_official_model("gemini-2.5-flash", filter_type="Fast")
-    assert controller.official_model == "gemini-2.5-flash"
+    assert controller.select_official_llm("Gemini") == list(__import__("src.backend.api_config_service", fromlist=["official_llms"]).official_llms()["Gemini"]["models"])
+    current_gemini = controller.official_catalog["Gemini"]["models"]
+    assert current_gemini and not any(model in {"gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"} for model in current_gemini)
+    fast_model = next(model for model in current_gemini if "flash" in model or "luna" in model or "terra" in model)
+    controller.set_official_model(fast_model, filter_type="Fast")
+    assert controller.official_model == fast_model
     assert controller.official_filter == "Fast"
 
     rejected = controller.save_official_api("", config_path=tmp_path / "api_config.json")
@@ -249,6 +252,87 @@ def test_official_llm_selection_filter_and_safe_api_save(tmp_path: Path) -> None
     data = json.loads(contents)
     assert data["providers"][0]["auth"]["secret_ref"] == "env:GEMINI_API_KEY"
     assert "raw" not in contents.lower()
+
+
+def test_gemini_api_key_uses_google_header_only_and_strips_whitespace(monkeypatch):
+    from src.backend.audio_generation_service import _request_json
+    seen = {}
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self): return b'{"ok": true}'
+    def fake_open(request, timeout):
+        seen["url"] = request.full_url
+        seen["headers"] = {key.lower(): value for key, value in request.header_items()}
+        seen["timeout"] = timeout
+        return Response()
+    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    result = _request_json("https://generativelanguage.googleapis.com/v1beta/models/gemini-test:generateContent/", {}, "  unit-test-google-key  ", headers={"x-goog-api-key": "unit-test-google-key"})
+    assert result == {"ok": True}
+    assert seen["url"].endswith(":generateContent")
+    assert seen["headers"]["x-goog-api-key"] == "unit-test-google-key"
+    assert "authorization" not in seen["headers"]
+    assert seen["timeout"] == 20
+
+
+def test_api_http_errors_are_classified_and_secret_free(monkeypatch):
+    import urllib.error
+    from src.backend.audio_generation_service import _request_json
+    for code, expected in [(401, "401/403"), (404, "404"), (429, "429")]:
+        calls = {"n": 0}
+        def fake_open(*args, _code=code, **kwargs):
+            calls["n"] += 1
+            raise urllib.error.HTTPError("https://api.example/v1", _code, "", {}, None)
+        monkeypatch.setattr("urllib.request.urlopen", fake_open)
+        try:
+            _request_json("https://api.example/v1", {}, "unit-test-secret")
+        except RuntimeError as exc:
+            assert expected in str(exc)
+            assert "unit-test-secret" not in str(exc)
+        else:
+            raise AssertionError("HTTP failures must be classified")
+        assert calls["n"] == (2 if code == 429 else 1)
+
+
+def test_invalid_gateway_url_and_api_timeout_are_safe(monkeypatch, tmp_path):
+    from src.backend.audio_generation_service import _request_json
+    controller = DesktopAppController()
+    controller.set_model("third_party_gateway", url="not-a-url", model="m1", secret_ref="env:UNIT_TEST_KEY")
+    rejected = controller.save_gateway_api(config_path=tmp_path / "invalid.json")
+    assert rejected["ok"] is False and "URL" in rejected["error"]
+    assert not (tmp_path / "invalid.json").exists()
+
+    def timeout(*args, **kwargs): raise TimeoutError("sensitive-value")
+    monkeypatch.setattr("urllib.request.urlopen", timeout)
+    try:
+        _request_json("https://api.example/v1", {}, "unit-test-secret")
+    except RuntimeError as exc:
+        assert "timeout" in str(exc).lower()
+        assert "sensitive-value" not in str(exc)
+        assert "unit-test-secret" not in str(exc)
+    else:
+        raise AssertionError("timeout must be reported")
+
+
+def test_legacy_official_models_are_removed_when_loading_saved_config(tmp_path):
+    from src.backend.api_config_service import official_llms
+
+    config_path = tmp_path / "legacy-api.json"
+    config_path.write_text(json.dumps({"providers": [{
+        "provider_id": "official_google", "vendor": "google", "auth": {"secret_ref": "env:GEMINI_API_KEY"},
+        "models": [
+            {"model_id": "gemini-2.5-pro"},
+            {"model_id": "gemini-2.5-flash"},
+            {"model_id": "unrecognized-legacy-name"},
+        ],
+    }]}), encoding="utf-8")
+    controller = DesktopAppController(api_config_path=config_path)
+    supported = list(official_llms()["Gemini"]["models"])
+    assert controller.official_catalog["Gemini"]["models"] == supported
+    assert controller.official_model == supported[0]
+    assert "gemini-2.5-pro" not in controller.official_catalog["Gemini"]["models"]
+    assert "gemini-2.5-flash" not in controller.official_catalog["Gemini"]["models"]
+    assert "unrecognized-legacy-name" not in controller.official_catalog["Gemini"]["models"]
 
 
 def test_api_sections_collapse_exclusively_and_gateway_fields_stay_in_api_cluster():
@@ -265,8 +349,10 @@ def test_api_sections_collapse_exclusively_and_gateway_fields_stay_in_api_cluste
     source = (Path(__file__).parents[2] / "src" / "frontend" / "app.py").read_text(encoding="utf-8")
     settings_body = source[source.index("def _settings(self):"):source.index("def _render_model_picker(self, parent):")]
     model_cluster = source[source.index("def _render_model_picker(self, parent):"):source.index("def _filtered_models(self):")]
-    voice_at = settings_body.index('self._label(right, "Voice & Nghe thử")')
-    assert settings_body.index("self._render_model_picker(right)") < voice_at
+    assert 'self._label(right, "Voice / TTS · độc lập với LLM")' in settings_body
+    assert 'values=["Dùng nguồn mặc định khả dụng", "TTS free (cục bộ)", "Endpoint riêng /audio/speech"]' in settings_body
+    assert "self.tts_url_entry =" in settings_body and "self.tts_secret_entry =" in settings_body
+    assert 'self._label(parent, "Viết kịch bản (LLM)")' in model_cluster
     assert all(token in model_cluster for token in ("self.url =", "self.model_name =", "self.secret_ref =", 'text="Lưu API bên thứ 3"'))
     assert "self.gateway.pack" not in settings_body
     assert 'after=self.official_toggle' in model_cluster
@@ -318,6 +404,8 @@ def test_api_click_handlers_expand_panels_even_when_selection_matches_default():
     assert "pack_propagate(False)" not in source
     assert 'text="Chạy thử"' in source
     assert 'command=self._run_configuration_test' in source
+    assert "Bước 1: Viết kịch bản (LLM)" in source
+    assert "Bước 2: Tạo voice (TTS)" in source
     assert 'text="Tiếp tục →"' in source
     assert "self._footer(self._dashboard, self._continue); self._bubble()" in source
 
@@ -439,8 +527,10 @@ def test_run_test_button_handler_updates_visible_status_and_continue_still_works
     app.official_ref_entry = FakeInput("")
     result = app._run_configuration_test()
     assert result["ok"] is False  # No API has been configured yet.
-    assert "API chính hãng chưa được lưu cấu hình." in result["error"]
-    assert "Chưa tạo được voice" in app.config_test_status.options["text"]
+    assert "Bước 1:" in result["error"] and "API chính hãng chưa được lưu cấu hình." in result["error"]
+    assert "Bước 1:" in app.config_test_status.options["text"]
+    assert app.controller.script_step_status == "Thất bại"
+    assert app.controller.tts_step_status == "Chờ bước 1"
     assert app.config_test_status.options["text_color"] == "#d34b52"
 
     app.model_type_var = FakeInput("official")
@@ -491,8 +581,13 @@ def test_support_bubble_open_close_and_send_in_headless_controller():
     assert shell.controller.toggle_assistant(False) is False
 
 
-def test_account_profiles_persist_between_controller_sessions(tmp_path):
+def test_account_profiles_persist_between_controller_sessions(tmp_path, monkeypatch):
     from src.backend.account_service import load_accounts
+    monkeypatch.setattr("src.frontend.app.get_writable_config_path", lambda: tmp_path / "missing-api.json")
+    source = (Path(__file__).parents[2] / "src" / "frontend" / "app.py").read_text(encoding="utf-8")
+    heading = source[source.index("def _heading(self, title, subtitle):"):source.index("def _account_changed(self, value):")]
+    assert "self.account_menu" not in heading and 'text="Account"' not in heading
+    assert "☀ Sáng" in heading and "☾ Tối" in heading
     first = DesktopAppController()
     first.account_config_path = tmp_path / "accounts.json"
     first.select_account("Studio A")
@@ -500,6 +595,19 @@ def test_account_profiles_persist_between_controller_sessions(tmp_path):
     loaded = load_accounts(path=tmp_path / "accounts.json")
     assert loaded == {"accounts": ["Default", "Studio A", "Gateway Team"], "current": "Studio A"}
     assert "secret" not in (tmp_path / "accounts.json").read_text(encoding="utf-8").lower()
+
+    second_session = DesktopAppController(account_config_path=tmp_path / "accounts.json")
+    assert second_session.account_name == "Studio A"
+    assert second_session.account_names == ["Default", "Studio A", "Gateway Team"]
+    second_session.select_account("Gateway Team")
+    third_session = DesktopAppController(account_config_path=tmp_path / "accounts.json")
+    assert third_session.account_name == "Gateway Team"
+    assert third_session.select_account("Studio Renamed") == "Studio Renamed"
+    reopened = DesktopAppController(account_config_path=tmp_path / "accounts.json")
+    assert reopened.account_name == "Studio Renamed"
+    assert "Studio Renamed" in reopened.account_names
+    reopened.rename_account("Studio Renamed", "Studio Final")
+    assert DesktopAppController(account_config_path=tmp_path / "accounts.json").account_name == "Studio Final"
 
 
 def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
@@ -509,16 +617,22 @@ def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
     controller.api_config_path.write_text(json.dumps({"providers": [{"provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "openai", "source_type": "official", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []}]}), encoding="utf-8")
     controller.official_configured = True
     calls = {}
-    def fake_generator(config, request, *, output_dir=None):
-        calls["config"] = config; calls["request"] = request
+    def fake_generator(config, request, *, tts_config=None, stage_callback=None, output_dir=None):
+        calls["config"] = config; calls["request"] = request; calls["tts_config"] = tts_config
+        if stage_callback:
+            stage_callback("script", "complete"); stage_callback("tts", "complete")
         return {"ok": True, "audio_path": str(tmp_path / "voice.mp3"), "duration_seconds": 30, "text": "demo"}
     result = controller.generate_audio(character="Nữ", ending="Open Ending", chapter_count=2, voice="Nam", service=fake_generator)
     assert result["ok"] is True
     assert calls["request"]["genres"] == ["Phiêu lưu"]
     assert calls["request"]["character"] == "Nữ"
     assert calls["request"]["ending"] == "Open Ending"
-    assert calls["request"]["chapter_count"] == 2
+    assert calls["request"]["chapter_count"] == 1  # Chạy thử luôn giới hạn một chương mẫu.
     assert calls["request"]["voice"] == "Nam"
+    assert calls["tts_config"]["provider"]["vendor"] == "openai"  # an available default TTS source is selected
+    assert calls["tts_config"]["mode"] == "default"
+    assert controller.script_step_status == "Hoàn tất"
+    assert controller.tts_step_status == "Hoàn tất"
     assert "token" not in calls["config"]
     def fail(*args, **kwargs): raise RuntimeError("Kết nối bị từ chối.")
     try:
@@ -527,6 +641,42 @@ def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
         assert str(exc) == "Kết nối bị từ chối."
     else:
         raise AssertionError("generation errors must be visible")
+
+
+def test_free_tts_mode_is_passed_to_trial_generation_and_uses_local_engine(monkeypatch, tmp_path):
+    from src.backend import audio_generation_service
+
+    controller = DesktopAppController(api_config_path=tmp_path / "api.json")
+    controller.add_genre("Kinh dị")
+    controller.api_config_path.write_text(json.dumps({"providers": [{
+        "provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "anthropic",
+        "source_type": "official", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []
+    }]}), encoding="utf-8")
+    controller.official_configured = True
+    controller.tts_mode = "free"
+    calls = {}
+    def fake_generator(config, request, *, tts_config=None, stage_callback=None, output_dir=None):
+        calls["tts_config"] = tts_config
+        if stage_callback:
+            stage_callback("script", "complete"); stage_callback("tts", "complete")
+        return {"ok": True, "audio_path": "preview.wav", "duration_seconds": 30, "tts_source": "free"}
+    result = controller.generate_audio(service=fake_generator, output_dir=tmp_path)
+    assert result["ok"] is True and calls["tts_config"]["mode"] == "free"
+
+    monkeypatch.setattr(audio_generation_service, "_synthesize_free", lambda text, voice, output_dir=None: (b"local-audio", "edge-tts · test"))
+    monkeypatch.setattr(audio_generation_service, "_trim_audio_to_preview", lambda path: 30.0)
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "in-memory-test-value")
+    def llm_call(*args, **kwargs):
+        return {"choices": [{"message": {"content": "A short test story."}}]}
+    stages = []
+    actual = audio_generation_service.generate_audio_preview(
+        {"provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}}, "model": "test-model"},
+        {"voice": "Nữ"}, tts_config={"mode": "free"}, llm_call=llm_call,
+        stage_callback=lambda stage, status: stages.append((stage, status)), output_dir=tmp_path)
+    assert actual["ok"] and actual["tts_source"] == "free"
+    assert actual["tts_model"].startswith("edge-tts")
+    assert actual["duration_seconds"] == 30
+    assert stages[-1] == ("tts", "complete")
 
 
 def test_render_model_picker_initializes_model_type_var_and_expands_on_click(monkeypatch) -> None:

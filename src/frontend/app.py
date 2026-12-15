@@ -15,7 +15,7 @@ from src.backend import (
     normalize_overview, resolve_resource, run_sample_scenario, validate_all_fixtures,
     validate_json_text, get_writable_data_dir,
 )
-from src.backend.api_config_service import official_llms, save_api_provider
+from src.backend.api_config_service import official_llms, normalize_official_model_ids, save_api_provider
 from src.backend.account_service import account_key, load_accounts, save_accounts
 from src.backend.audio_generation_service import generate_audio_preview
 
@@ -36,7 +36,7 @@ def get_writable_config_path():
 
 class DesktopAppController:
     """Framework-neutral state/controller; safe for headless interaction tests."""
-    def __init__(self) -> None:
+    def __init__(self, *, account_config_path=None, api_config_path=None) -> None:
         self.screen = "dashboard"
         self.genres: list[str] = []
         self.main_character = "Nam"
@@ -60,6 +60,7 @@ class DesktopAppController:
         self.tts_model = "tts-1"
         self.tts_secret_ref = ""
         self.tts_configured = False
+        self.tts_mode = "default"
         self.script_step_status = "Chưa chạy"
         self.tts_step_status = "Chưa chạy"
         self.preview_state = "paused"
@@ -69,19 +70,19 @@ class DesktopAppController:
         self.assistant_open = False
         self.assistant_messages: list[dict[str, str]] = []
         self.last_configuration_test: dict[str, Any] | None = None
-        self.account_state = load_accounts()
+        self.account_config_path = account_config_path
+        self.api_config_path = api_config_path
+        self.account_state = load_accounts(path=account_config_path)
         self.account_name = self.account_state["current"]
         self.account_names = self.account_state["accounts"]
         self.gateway_account_name = self.account_name
         self.voice_output_path = ""
         self.generation_status = ""
         self.generation_service = generate_audio_preview
-        self.account_config_path = None
-        self.api_config_path = None
         self.voice_player = None
         try:
             import json
-            configured = json.loads(get_writable_config_path().read_text(encoding="utf-8"))
+            configured = json.loads((self.api_config_path or get_writable_config_path()).read_text(encoding="utf-8"))
             for provider in configured.get("providers", []):
                 pid = str(provider.get("provider_id", ""))
                 if pid.startswith("gateway_") and (pid == "gateway_" + account_key(self.account_name) or pid == "third_party_gateway"):
@@ -100,12 +101,19 @@ class DesktopAppController:
                         self.official_configured = True
                         self.official_secret_ref = provider.get("auth", {}).get("secret_ref", "")
                         self.official_llm = llm_name
+                        self.official_model = self.official_catalog[llm_name]["models"][0]
                         models = provider.get("models", [])
-                        model_ids = [item.get("model_id") for item in models if item.get("model_id")]
+                        model_ids = normalize_official_model_ids(vendor, models)
                         if model_ids:
                             known = self.official_catalog[llm_name]["models"]
                             known.extend(model for model in model_ids if model not in known)
                             self.official_model = model_ids[0]
+                if pid == "desktop_tts_custom" and "tts" in provider.get("capability_groups", []):
+                    self.tts_configured = True
+                    self.tts_provider_id = pid
+                    self.tts_url = provider.get("base_url", "")
+                    models = provider.get("models", [])
+                    self.tts_model = models[0].get("model_id", "tts-1") if models else "tts-1"
         except (OSError, ValueError, TypeError):
             pass
 
@@ -115,7 +123,47 @@ class DesktopAppController:
         if value not in self.account_names: self.account_names.append(value)
         self.account_name = value
         self.account_state = save_accounts(self.account_names, value, path=path or self.account_config_path)
+        self.gateway_account_name = value
+        self.gateway_provider_id = "gateway_" + account_key(value)
+        self._load_account_api_settings()
         return value
+
+    def _load_account_api_settings(self):
+        """Reload the selected account's provider metadata from durable config."""
+        import json
+        self.official_configured = False
+        self.gateway_configured = False
+        self.official_secret_ref = ""
+        self.gateway_secret_ref = ""
+        self.gateway_url = self.gateway_model = ""
+        try:
+            configured = json.loads((self.api_config_path or get_writable_config_path()).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        for provider in configured.get("providers", []):
+            pid = str(provider.get("provider_id", ""))
+            if pid == self.gateway_provider_id or (self.account_name == "Default" and pid == "third_party_gateway"):
+                self.gateway_configured = True
+                self.gateway_provider_id = pid
+                self.gateway_secret_ref = provider.get("auth", {}).get("secret_ref", "")
+                self.gateway_url = provider.get("base_url", "")
+                models = provider.get("models", [])
+                self.gateway_model = models[0].get("model_id", "") if models else ""
+            elif pid.startswith("official_"):
+                vendor = provider.get("vendor")
+                llm_name = next((name for name, meta in official_llms().items() if meta["vendor"] == vendor), None)
+                suffix = "" if self.account_name == "Default" else "_" + account_key(self.account_name)
+                if llm_name and pid == f"official_{vendor}{suffix}":
+                    self.official_configured = True
+                    self.official_secret_ref = provider.get("auth", {}).get("secret_ref", "")
+                    self.official_llm = llm_name
+                    self.official_model = self.official_catalog[llm_name]["models"][0]
+                    models = provider.get("models", [])
+                    model_ids = normalize_official_model_ids(vendor, models)
+                    if model_ids:
+                        known = self.official_catalog[llm_name]["models"]
+                        known.extend(model for model in model_ids if model not in known)
+                        self.official_model = model_ids[0]
 
     def save_gateway_account(self, name, *, path=None):
         value = str(name).strip()
@@ -125,7 +173,19 @@ class DesktopAppController:
         # Each named gateway account maps to an independent provider id.
         self.gateway_provider_id = "gateway_" + account_key(value)
         self.account_state = save_accounts(self.account_names, self.account_name, path=path or self.account_config_path)
+        self.account_state = load_accounts(path=path or self.account_config_path)
+        self.account_names = self.account_state["accounts"]
         return value
+
+    def rename_account(self, old_name, new_name, *, path=None):
+        from src.backend.account_service import rename_account
+        self.account_state = rename_account(old_name, new_name, path=path or self.account_config_path)
+        self.account_names = self.account_state["accounts"]
+        self.account_name = self.account_state["current"]
+        self.gateway_account_name = self.account_name
+        self.gateway_provider_id = "gateway_" + account_key(self.account_name)
+        self._load_account_api_settings()
+        return self.account_state
 
     def generate_audio(self, *, genres=None, character=None, ending=None, chapter_count=None, voice=None, service=None, output_dir=None):
         chosen_genres = list(genres if genres is not None else self.genres)
@@ -146,7 +206,7 @@ class DesktopAppController:
             provider_id = getattr(self, "gateway_provider_id", "third_party_gateway")
             model = self.gateway_model
         if issues:
-            raise RuntimeError(" ".join(issues))
+            raise RuntimeError("Bước 1: " + " ".join(issues))
         from pathlib import Path
         config_path = self.api_config_path or (get_writable_config_path())
         try:
@@ -161,8 +221,9 @@ class DesktopAppController:
         # OpenAI/Gateway speech endpoint rather than coupling TTS to Claude/Gemini.
         if tts_provider is None:
             tts_provider = next((item for item in saved.get("providers", []) if item.get("vendor") == "openai" or item.get("source_type") == "third_party_gateway"), None)
+        # Chạy thử luôn tạo đúng một chương mẫu, bất kể số chương toàn dự án.
         request = {"genres": chosen_genres, "character": character or self.main_character,
-                   "ending": ending or self.ending, "chapter_count": int(count), "voice": voice or self.voice_gender,
+                   "ending": ending or self.ending, "chapter_count": 1, "voice": voice or self.voice_gender,
                    "account": self.account_name}
         self.script_step_status, self.tts_step_status = "Đang chạy", "Chờ bước 1"
         def update_stage(stage, status):
@@ -171,7 +232,7 @@ class DesktopAppController:
             else: self.tts_step_status = value
         result = (service or self.generation_service)(
             {"provider": provider, "model": model}, request,
-            tts_config={"provider": tts_provider, "model": self.tts_model} if tts_provider else None,
+            tts_config={"provider": tts_provider, "model": self.tts_model, "mode": self.tts_mode},
             stage_callback=update_stage, output_dir=output_dir)
         self.voice_output_path = result.get("audio_path", "")
         self.generation_status = "Đã tạo voice nghe thử thành công." if result.get("ok") else "Chưa tạo được voice."
@@ -307,7 +368,7 @@ class DesktopAppController:
         result = save_api_provider({
             "provider_id": provider_id, "display_name": f"{self.official_llm} chính hãng",
             "vendor": meta["vendor"], "source_type": "official", "base_url": meta["base_url"],
-            "capability_groups": ["llm"], "auth": {"secret_ref": credential, "auth_scheme": "bearer"},
+            "capability_groups": ["llm"], "auth": {"secret_ref": credential, "auth_scheme": "api_key_header" if meta["vendor"] == "google" else "bearer"},
             "models": [{"model_id": model, "capability_group": "llm", "roles": ["writer", "memory_summary", "orchestrator"]} for model in self.official_catalog[self.official_llm]["models"]],
             "priority": 1, "enabled": True,
         }, config_path=config_path)
@@ -317,7 +378,12 @@ class DesktopAppController:
         return result
 
     def save_gateway_api(self, *, config_path=None):
-        if not all((self.gateway_url, self.gateway_model, self.gateway_secret_ref)):
+        from src.backend.audio_generation_service import _safe_api_url
+        normalized_url = _safe_api_url(self.gateway_url)
+        if not normalized_url:
+            return {"ok": False, "error": "URL API bên thứ 3 không hợp lệ; cần http:// hoặc https:// và host hợp lệ."}
+        self.gateway_url = normalized_url
+        if not self.gateway_model.strip() or not self.gateway_secret_ref.strip():
             return {"ok": False, "error": "Cần URL, model và secret_ref hợp lệ; không nhập API key thô."}
         result = save_api_provider({
             "provider_id": getattr(self, "gateway_provider_id", "third_party_gateway"), "display_name": f"Gateway · {self.gateway_account_name}",
@@ -409,10 +475,6 @@ class VideDesktopApp:
     def _heading(self, title, subtitle):
         row = ctk.CTkFrame(self.page, fg_color="transparent"); row.pack(fill="x")
         ctk.CTkLabel(row, text=title, font=ctk.CTkFont(size=27, weight="bold"), text_color=self.colors["text"]).pack(side="left", anchor="w", pady=(4, 3))
-        self.account_menu = ctk.CTkOptionMenu(row, values=[*self.controller.account_names, "+ Account mới..."], width=170, command=self._account_changed)
-        self.account_menu.set(self.controller.account_name)
-        self.account_menu.pack(side="right", padx=(8, 0))
-        ctk.CTkLabel(row, text="Account", text_color=self.colors["muted"]).pack(side="right", padx=(10, 2))
         ctk.CTkButton(row, text="☀ Sáng" if self.dark else "☾ Tối", width=104, height=36, command=self._toggle_theme).pack(side="right", padx=(0, 8))
         ctk.CTkLabel(self.page, text=subtitle, text_color=self.colors["muted"]).pack(anchor="w", pady=(0, 20))
 
@@ -472,7 +534,9 @@ class VideDesktopApp:
         self.run_test_button.pack(anchor="w", padx=16, pady=(2, 8))
         self._label(right, "Voice / TTS · độc lập với LLM")
         self.tts_mode = ctk.StringVar(value="Dùng nguồn mặc định khả dụng")
-        ctk.CTkOptionMenu(right, values=["Dùng nguồn mặc định khả dụng", "Endpoint riêng /audio/speech"], variable=self.tts_mode, command=self._tts_mode_changed).pack(fill="x", padx=16, pady=3)
+        ctk.CTkOptionMenu(right, values=["Dùng nguồn mặc định khả dụng", "TTS free (cục bộ)", "Endpoint riêng /audio/speech"], variable=self.tts_mode, command=self._tts_mode_changed).pack(fill="x", padx=16, pady=3)
+        self.tts_free_status = ctk.CTkLabel(right, text="TTS free: phát hiện engine khi chạy thử.", text_color=self.colors["muted"])
+        self.tts_free_status.pack(anchor="w", padx=16, pady=(0, 3))
         self.tts_config_panel = ctk.CTkFrame(right, fg_color=self.colors["soft"], corner_radius=10)
         self.tts_url_entry = ctk.CTkEntry(self.tts_config_panel, placeholder_text="URL TTS (base URL, endpoint /audio/speech)"); self.tts_url_entry.pack(fill="x", padx=8, pady=(8, 3))
         self.tts_model_entry = ctk.CTkEntry(self.tts_config_panel, placeholder_text="Model TTS (mặc định tts-1)"); self.tts_model_entry.insert(0, self.controller.tts_model); self.tts_model_entry.pack(fill="x", padx=8, pady=3)
@@ -539,6 +603,9 @@ class VideDesktopApp:
         ctk.CTkButton(parent, text="Lưu API chính hãng", command=self._save_official).pack(anchor="w", padx=16, pady=(2, 8))
 
     def _tts_mode_changed(self, value):
+        self.controller.tts_mode = "free" if value == "TTS free (cục bộ)" else "custom" if value == "Endpoint riêng /audio/speech" else "default"
+        if hasattr(self, "tts_free_status"):
+            self.tts_free_status.configure(text="TTS free sẽ dùng engine cục bộ khả dụng (Windows SAPI hoặc edge-tts), nếu không sẽ báo thiếu engine.", text_color=self.colors["muted"])
         if value == "Endpoint riêng /audio/speech":
             self.tts_config_panel.pack(fill="x", padx=14, pady=(0, 5))
         else:
@@ -574,6 +641,7 @@ class VideDesktopApp:
             if not value: return
         self.controller.save_gateway_account(value)
         self.gateway_account_var.set(value)
+        self.official_account_var.set(value)
         self.gateway_account_menu.configure(values=[*self.controller.account_names, "+ Account mới..."])
 
     def _official_account_changed(self, value):
@@ -626,8 +694,8 @@ class VideDesktopApp:
     def _filtered_models(self):
         models = list(self.controller.official_catalog[self.controller.official_llm]["models"])
         filter_type = self.controller.official_filter
-        if filter_type == "Pro": models = [model for model in models if any(key in model.lower() for key in ("opus", "pro", "4.1"))]
-        elif filter_type == "Fast": models = [model for model in models if any(key in model.lower() for key in ("haiku", "flash", "mini", "o3-mini"))]
+        if filter_type == "Pro": models = [model for model in models if any(key in model.lower() for key in ("opus", "pro", "astra", "sol", "fable"))]
+        elif filter_type == "Fast": models = [model for model in models if any(key in model.lower() for key in ("haiku", "flash", "mini", "luna", "terra"))]
         return models or list(self.controller.official_catalog[self.controller.official_llm]["models"])
 
     def _llm_changed(self, value):
@@ -692,6 +760,9 @@ class VideDesktopApp:
         self.controller.main_character = self.character.get()
         self.controller.ending = self.ending.get()
         self.controller.voice_gender = self.voice.get()
+        if getattr(self, "tts_mode", None) is not None:
+            selected_tts_mode = self.tts_mode.get()
+            self.controller.tts_mode = "free" if selected_tts_mode == "TTS free (cục bộ)" else "custom" if selected_tts_mode == "Endpoint riêng /audio/speech" else "default"
         if getattr(self, "model_type_var", None) is not None:
             self.controller.model_type = self.model_type_var.get()
         if self.controller.model_type == "third_party_gateway" and getattr(self, "secret_ref", None) is not None:
@@ -714,6 +785,12 @@ class VideDesktopApp:
                     "tts_status": self.controller.tts_step_status, "result": result}
         except Exception as exc:
             message = str(exc)
+            if self.controller.script_step_status == "Đang chạy":
+                failed_stage = "tts" if message.startswith("Bước 2:") else "script"
+                if failed_stage == "script": self.controller.script_step_status = "Thất bại"
+                else:
+                    self.controller.script_step_status = "Hoàn tất"
+                    self.controller.tts_step_status = "Thất bại"
             self._update_step_labels()
             self.config_test_status.configure(text=message, text_color="#d34b52")
             if hasattr(self, "preview_label"): self.preview_label.configure(text="Voice chưa được tạo.")

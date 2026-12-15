@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-15T09:25:26Z",
+  "providers": [
+    {
+      "provider_id": "third_party_gateway",
+      "display_name": "Gateway · Default",
+      "vendor": "custom_gateway",
+      "source_type": "third_party_gateway",
+      "base_url": "https://gateway.example/v1",
+      "capability_groups": [
+        "llm"
+      ],
+      "auth": {
+        "secret_ref": "secretstore:opaque-test-alias",
+        "auth_scheme": "bearer"
+      },
+      "models": [
+        {
+          "model_id": "m1",
+          "capability_group": "llm",
+          "roles": [
+            "writer",
+            "memory_summary",
+            "orchestrator"
+          ]
+        }
+      ],
+      "priority": 2,
+      "enabled": true
+    }
+  ],
+  "group_defaults": {
+    "llm": {
+      "active_provider_id": "third_party_gateway",
+      "active_model_id": "m1"
+    },
+    "image_video": {
+      "active_provider_id": null,
+      "active_model_id": null
+    },
+    "tts": {
+      "active_provider_id": null,
+      "active_model_id": null
+    },
+    "assistant_chat": {
+      "active_provider_id": null,
+      "active_model_id": null
+    }
+  },
+  "checkpoint_policy": {
+    "on_http_429": true,
+    "on_network_error": true,
+    "on_credit_exhausted": true,
+    "open_config_ui": true
+  }
+}

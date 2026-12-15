@@ -37,6 +37,21 @@ def load_accounts(*, path: Path | None = None) -> dict[str, Any]:
     return {"accounts": ["Default"], "current": "Default"}
 
 
+def rename_account(old_name: str, new_name: str, *, path: Path | None = None) -> dict[str, Any]:
+    """Rename one account in the durable profile index atomically."""
+    old_value, new_value = str(old_name).strip(), str(new_name).strip()
+    if not old_value or not new_value:
+        raise ValueError("Tên account không được để trống")
+    state = load_accounts(path=path)
+    if old_value not in state["accounts"]:
+        raise ValueError("Không tìm thấy account cần đổi tên")
+    if new_value != old_value and new_value in state["accounts"]:
+        raise ValueError("Tên account đã tồn tại")
+    names = [new_value if name == old_value else name for name in state["accounts"]]
+    current = new_value if state["current"] == old_value else state["current"]
+    return save_accounts(names, current, path=path)
+
+
 def save_accounts(accounts: list[str], current: str, *, path: Path | None = None) -> dict[str, Any]:
     cleaned = list(dict.fromkeys(name.strip() for name in accounts if name.strip()))
     if current.strip() and current.strip() not in cleaned:

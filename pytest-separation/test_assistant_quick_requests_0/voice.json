@@ -1,0 +1,1 @@
+{"schema_version":"1.0.0","conversation_id":"desktop_demo","project_id":"project_demo","user_message":"Tôi muốn đổi giọng đọc","created_at":"2026-12-15T16:25:26+07:00","intent":{"intent_type":"change_voice","target_module":"tts","target_ids":{},"confidence":0.88},"routing":{"orchestrator_model_ref":"prov_llm_official:writer-large","dispatched_agents":["tts"],"dispatched":true}}

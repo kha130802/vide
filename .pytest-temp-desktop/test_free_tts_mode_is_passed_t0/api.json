@@ -1,0 +1,1 @@
+{"providers": [{"provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "anthropic", "source_type": "official", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []}]}

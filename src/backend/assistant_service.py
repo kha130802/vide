@@ -30,12 +30,12 @@ def build_demo_api_config() -> dict[str, Any]:
                 "auth": {"secret_ref": "env:LLM_API_KEY", "auth_scheme": "bearer"},
                 "models": [
                     {
-                        "model_id": "writer-large",
+                        "model_id": "gpt-6.2-sol",
                         "capability_group": "llm",
                         "roles": ["writer", "memory_summary", "orchestrator"],
                     },
                     {
-                        "model_id": "assistant-fast",
+                        "model_id": "gpt-6-luna",
                         "capability_group": "assistant_chat",
                         "roles": ["assistant_chat"],
                     },
@@ -45,10 +45,10 @@ def build_demo_api_config() -> dict[str, Any]:
             }
         ],
         "group_defaults": {
-            "llm": {"active_provider_id": "prov_llm_official", "active_model_id": "writer-large"},
+            "llm": {"active_provider_id": "prov_llm_official", "active_model_id": "gpt-6.2-sol"},
             "image_video": {"active_provider_id": None, "active_model_id": None},
             "tts": {"active_provider_id": None, "active_model_id": None},
-            "assistant_chat": {"active_provider_id": "prov_llm_official", "active_model_id": "assistant-fast"},
+            "assistant_chat": {"active_provider_id": "prov_llm_official", "active_model_id": "gpt-6-luna"},
         },
         "checkpoint_policy": {
             "on_http_429": True,
