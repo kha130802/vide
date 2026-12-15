@@ -1,0 +1,84 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-15T08:59:25Z",
+  "providers": [
+    {
+      "provider_id": "official_openai",
+      "display_name": "GPT chính hãng",
+      "vendor": "openai",
+      "source_type": "official",
+      "base_url": "https://api.openai.com/v1",
+      "capability_groups": [
+        "llm"
+      ],
+      "auth": {
+        "secret_ref": "env:GPT_API_KEY",
+        "auth_scheme": "bearer"
+      },
+      "models": [
+        {
+          "model_id": "gpt-4.1",
+          "capability_group": "llm",
+          "roles": [
+            "writer",
+            "memory_summary",
+            "orchestrator"
+          ]
+        },
+        {
+          "model_id": "gpt-4.1-mini",
+          "capability_group": "llm",
+          "roles": [
+            "writer",
+            "memory_summary",
+            "orchestrator"
+          ]
+        },
+        {
+          "model_id": "o3-mini",
+          "capability_group": "llm",
+          "roles": [
+            "writer",
+            "memory_summary",
+            "orchestrator"
+          ]
+        },
+        {
+          "model_id": "gpt-custom-test",
+          "capability_group": "llm",
+          "roles": [
+            "writer",
+            "memory_summary",
+            "orchestrator"
+          ]
+        }
+      ],
+      "priority": 1,
+      "enabled": true
+    }
+  ],
+  "group_defaults": {
+    "llm": {
+      "active_provider_id": "official_openai",
+      "active_model_id": "gpt-4.1"
+    },
+    "image_video": {
+      "active_provider_id": null,
+      "active_model_id": null
+    },
+    "tts": {
+      "active_provider_id": null,
+      "active_model_id": null
+    },
+    "assistant_chat": {
+      "active_provider_id": null,
+      "active_model_id": null
+    }
+  },
+  "checkpoint_policy": {
+    "on_http_429": true,
+    "on_network_error": true,
+    "on_credit_exhausted": true,
+    "open_config_ui": true
+  }
+}

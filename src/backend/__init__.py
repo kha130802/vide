@@ -15,12 +15,28 @@ from src.backend.contract_service import (
 )
 from src.backend.paths import get_bundle_root, get_writable_data_dir, resolve_resource
 from src.backend.project_service import STANDARD_THRESHOLDS, load_workflow_summary
+from src.backend.no_code_service import (
+    SCREEN_LABELS,
+    dispatch_no_code_assistant,
+    explain_validation,
+    get_sample_scenarios,
+    infer_assistant_intent,
+    normalize_overview,
+    run_sample_scenario,
+)
 
 __all__ = [
     "DEFAULT_SCREENS",
     "SCHEMA_NAMES",
     "STANDARD_THRESHOLDS",
     "SUPPORTED_INTENTS",
+    "SCREEN_LABELS",
+    "dispatch_no_code_assistant",
+    "explain_validation",
+    "get_sample_scenarios",
+    "infer_assistant_intent",
+    "normalize_overview",
+    "run_sample_scenario",
     "dispatch_assistant_message",
     "get_assistant_mount",
     "get_bundle_root",

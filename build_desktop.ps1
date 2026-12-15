@@ -57,6 +57,7 @@ $PyInstallerArgs += @(
     "--specpath", $BuildTemp,
     "--collect-all", "customtkinter",
     "--hidden-import", "src.backend",
+    "--hidden-import", "src.backend.no_code_service",
     "--hidden-import", "src.frontend"
 )
 $PyInstallerArgs += $AddDataArgs

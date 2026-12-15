@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0.0",
+  "providers": [
+    {
+      "provider_id": "provider-a",
+      "display_name": "Provider A",
+      "vendor": "vendor-a",
+      "source_type": "official",
+      "base_url": "https://example.invalid/api",
+      "capability_groups": [
+        "llm"
+      ],
+      "auth": {
+        "secret_ref": "env:APP_TEST_SECRET",
+        "auth_scheme": "bearer"
+      },
+      "models": [
+        {
+          "model_id": "model-a",
+          "capability_group": "llm",
+          "roles": [
+            "writer"
+          ]
+        }
+      ],
+      "priority": 1,
+      "enabled": true
+    }
+  ],
+  "group_defaults": {
+    "llm": {
+      "active_provider_id": null,
+      "active_model_id": null
+    },
+    "image_video": {
+      "active_provider_id": null,
+      "active_model_id": null
+    },
+    "tts": {
+      "active_provider_id": null,
+      "active_model_id": null
+    },
+    "assistant_chat": {
+      "active_provider_id": null,
+      "active_model_id": null
+    }
+  },
+  "checkpoint_policy": {
+    "on_http_429": true,
+    "on_network_error": true,
+    "on_credit_exhausted": true,
+    "open_config_ui": true
+  }
+}

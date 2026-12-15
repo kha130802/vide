@@ -14,6 +14,16 @@ STANDARD_THRESHOLDS: dict[str, Any] = {
     "max_expand_attempts": 3,
 }
 
+# Technical validator diagnostics mapped to actionable Vietnamese user guidance.
+VALIDATION_GUIDANCE: dict[str, str] = {
+    "min_chapter_words": "Đặt độ dài tối thiểu mỗi chương thành 1.501 từ (nhiều hơn 1.500).",
+    "preview_duration_seconds": "Tạo lại bản nghe thử đủ 30 giây rồi xác nhận giọng đọc.",
+    "word_count": "Bổ sung nội dung có ý nghĩa; chương hoàn thành cần ít nhất 1.501 từ.",
+    "secret_ref": "Chỉ dùng tham chiếu an toàn env:TEN_BIEN hoặc secretstore:ten_bi_danh; không nhập khóa bí mật trực tiếp.",
+    "required": "Điền các thông tin bắt buộc còn thiếu rồi kiểm tra lại.",
+    "additional property": "Xóa trường không được hỗ trợ để dữ liệu khớp cấu hình chuẩn.",
+}
+
 _TASK_ROW_RE = re.compile(
     r"^\|\s*(TASK-\d+)\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|$"
 )
