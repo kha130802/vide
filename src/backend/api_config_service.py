@@ -15,7 +15,7 @@ from src.backend.paths import get_writable_data_dir
 _SECRET_REF = re.compile(r"(?:env:[A-Z][A-Z0-9_]*|secretstore:[A-Za-z0-9._-]+)\Z")
 _OFFICIAL = {
     "Claude": {"vendor": "anthropic", "base_url": "https://api.anthropic.com/v1", "models": ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")},
-    "Gemini": {"vendor": "google", "base_url": "https://generativelanguage.googleapis.com/v1beta", "models": ("gemini-3.1-pro-preview", "gemini-3.1-flash-preview", "gemini-3-flash-preview")},
+    "Gemini": {"vendor": "google", "base_url": "https://generativelanguage.googleapis.com/v1beta", "models": ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite")},
     "GPT": {"vendor": "openai", "base_url": "https://api.openai.com/v1", "models": ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")},
 }
 
@@ -25,7 +25,7 @@ _OFFICIAL = {
 _DEPRECATED_MODEL_IDS = frozenset({
     "claude-3-7-sonnet", "claude-3-5-haiku", "claude-3-opus",
     "claude-3-5-sonnet", "claude-3-haiku", "claude-2.1", "claude-2.0",
-    "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash",
+    "gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.5-pro", "gemini-2.5-flash",
     "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-4", "o3-mini",
     "writer-large", "assistant-fast",
 })
@@ -55,7 +55,7 @@ def normalize_official_model_ids(vendor: str, model_ids: Any) -> list[str]:
             is_custom = item.get("is_custom") is True
         else:
             model_id, is_custom = str(item or "").strip(), False
-        if not model_id or is_deprecated_model_id(model_id):
+        if not model_id or (is_deprecated_model_id(model_id) and not is_custom):
             continue
         if model_id not in catalog and not is_custom:
             continue
@@ -157,6 +157,47 @@ def resolve_secret_ref(secret_ref: str) -> str | None:
         return None
 
 
+def save_api_selection(provider_id: str, model_id: str, models: list[dict[str, Any]], *, config_path: Path | None = None) -> bool:
+    """Persist selected model and the custom catalog without replacing other providers."""
+    target = config_path or (get_writable_data_dir() / "api_config.json")
+    try:
+        current = json.loads(target.read_text(encoding="utf-8"))
+        providers = current.get("providers", [])
+        provider = next((item for item in providers if item.get("provider_id") == provider_id), None)
+        if not provider:
+            return False
+        valid_models = [dict(item) for item in models if isinstance(item, dict) and str(item.get("model_id", "")).strip()]
+        if model_id not in [item["model_id"] for item in valid_models]:
+            return False
+        provider["models"] = valid_models
+        provider["selected_model_id"] = model_id
+        group = next(iter(provider.get("capability_groups", [])), "llm")
+        defaults = current.setdefault("group_defaults", {})
+        defaults[group] = {"active_provider_id": provider_id, "active_model_id": model_id}
+        current["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        _atomic_write_json(target, current)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False) as stream:
+            temp_name = stream.name
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, target)
+    except OSError:
+        if temp_name:
+            try: os.unlink(temp_name)
+            except OSError: pass
+        raise
+
+
 def save_api_provider(provider: dict[str, Any], *, config_path: Path | None = None):
     """Atomically save a provider using a safe ref, migrating pasted secrets to OS keychain."""
     auth = provider.get("auth")
@@ -212,7 +253,11 @@ def save_api_provider(provider: dict[str, Any], *, config_path: Path | None = No
     defaults = current.get("group_defaults") or {group: {"active_provider_id": None, "active_model_id": None} for group in ("llm", "image_video", "tts", "assistant_chat")}
     group = groups[0]
     defaults.setdefault(group, {})
-    defaults[group] = {"active_provider_id": provider_id, "active_model_id": models[0]["model_id"]}
+    active_model_id = str(provider.get("selected_model_id") or models[0]["model_id"])
+    if active_model_id not in [item["model_id"] for item in models]:
+        active_model_id = models[0]["model_id"]
+    safe_provider["selected_model_id"] = active_model_id
+    defaults[group] = {"active_provider_id": provider_id, "active_model_id": active_model_id}
     data = {
         "schema_version": "1.0.0",
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),

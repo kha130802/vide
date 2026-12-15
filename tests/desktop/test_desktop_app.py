@@ -235,8 +235,9 @@ def test_official_llm_selection_filter_and_safe_api_save(tmp_path: Path) -> None
     controller = DesktopAppController()
     assert controller.select_official_llm("Gemini") == list(__import__("src.backend.api_config_service", fromlist=["official_llms"]).official_llms()["Gemini"]["models"])
     current_gemini = controller.official_catalog["Gemini"]["models"]
-    assert current_gemini and not any(model in {"gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"} for model in current_gemini)
-    fast_model = next(model for model in current_gemini if "flash" in model or "luna" in model or "terra" in model)
+    assert current_gemini == ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]
+    assert not any(model.lower().startswith("gemini-2.") for model in current_gemini)
+    fast_model = "gemini-3.5-flash-lite"
     controller.set_official_model(fast_model, filter_type="Fast")
     assert controller.official_model == fast_model
     assert controller.official_filter == "Fast"
@@ -252,6 +253,75 @@ def test_official_llm_selection_filter_and_safe_api_save(tmp_path: Path) -> None
     data = json.loads(contents)
     assert data["providers"][0]["auth"]["secret_ref"] == "env:GEMINI_API_KEY"
     assert "raw" not in contents.lower()
+
+
+def test_llm_endpoint_joining_and_gemini_model_normalization():
+    from src.backend.audio_generation_service import _gemini_model_name, _join_endpoint
+    assert _gemini_model_name("models/models/gemini-4-hydrogen") == "gemini-4-hydrogen"
+    assert _join_endpoint("https://generativelanguage.googleapis.com/v1beta/", "/models/gemini-4-hydrogen:generateContent") == \
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
+    assert _join_endpoint("https://gateway.example/v1/v1", "/chat/completions") == \
+        "https://gateway.example/v1/chat/completions"
+    assert _join_endpoint("https://gateway.example/v1/chat/completions", "/chat/completions") == \
+        "https://gateway.example/v1/chat/completions"
+    assert _join_endpoint("https://generativelanguage.googleapis.com/v1beta/models/", "/models/gemini-4-hydrogen:generateContent") == \
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
+
+
+def test_gemini_and_gateway_generation_use_normalized_endpoint_urls(monkeypatch, tmp_path):
+    from src.backend import audio_generation_service
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "in-memory-test")
+    calls = []
+    def fake_request(url, payload, token, **kwargs):
+        calls.append((url, payload, kwargs))
+        if "/models/" in url:
+            return {"candidates": [{"content": {"parts": [{"text": "Gemini sample"}]}}]}
+        return {"choices": [{"message": {"content": "Gateway sample"}}]}
+    monkeypatch.setattr(audio_generation_service, "_request_json", fake_request)
+    gemini = audio_generation_service.generate_audio_preview(
+        {"provider": {"vendor": "google", "base_url": "https://generativelanguage.googleapis.com/v1beta/models/", "auth": {"secret_ref": "env:UNIT_TEST"}}, "model": "models/models/gemini-4-hydrogen"},
+        {}, tts_config={"mode": "gtts"}, output_dir=tmp_path)
+    gateway = audio_generation_service.generate_audio_preview(
+        {"provider": {"vendor": "custom_gateway", "source_type": "third_party_gateway", "base_url": "https://gateway.example/v1/v1/chat/completions", "auth": {"secret_ref": "env:UNIT_TEST"}}, "model": "custom-model"},
+        {}, tts_config={"mode": "gtts"}, output_dir=tmp_path)
+    assert gemini["text"] == "Gemini sample"
+    assert gateway["text"] == "Gateway sample"
+    assert calls[0][0] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
+    assert calls[1][0] == "https://gateway.example/v1/chat/completions"
+    assert calls[1][1]["model"] == "custom-model"
+
+
+def test_gemini_404_diagnostic_contains_safe_model_and_endpoint(monkeypatch):
+    import urllib.error
+    from src.backend.audio_generation_service import _request_json
+    def fake_open(request, timeout):
+        assert request.full_url.endswith("/models/gemini-custom:generateContent")
+        raise urllib.error.HTTPError(request.full_url, 404, "missing", {}, None)
+    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    try:
+        _request_json("https://generativelanguage.googleapis.com/v1beta/models/gemini-custom:generateContent", {},
+                      "unit-test-secret", headers={"x-goog-api-key": "unit-test-secret"}, diagnostic_model="gemini-custom")
+    except RuntimeError as exc:
+        message = str(exc)
+        assert "404" in message and "model=gemini-custom" in message
+        assert "generativelanguage.googleapis.com/v1beta/models/gemini-custom" in message
+        assert "unit-test-secret" not in message
+    else:
+        raise AssertionError("404 should include safe diagnostic context")
+
+
+def test_custom_model_is_persisted_as_explicit_custom(tmp_path):
+    controller = DesktopAppController()
+    controller.select_official_llm("Gemini")
+    controller.add_official_model("gemini-user-enabled")
+    result = controller.save_official_api("env:GEMINI_API_KEY", config_path=tmp_path / "custom.json")
+    assert result["ok"]
+    entries = json.loads((tmp_path / "custom.json").read_text(encoding="utf-8"))["providers"][0]["models"]
+    custom = next(model for model in entries if model["model_id"] == "gemini-user-enabled")
+    assert custom["is_custom"] is True
+    from src.backend.api_config_service import normalize_official_model_ids
+    assert "gemini-user-enabled" in normalize_official_model_ids("google", entries)
+    assert "gemini-2.5-flash" in normalize_official_model_ids("google", [{"model_id": "gemini-2.5-flash", "is_custom": True}])
 
 
 def test_gemini_api_key_uses_google_header_only_and_strips_whitespace(monkeypatch):
@@ -329,7 +399,10 @@ def test_legacy_official_models_are_removed_when_loading_saved_config(tmp_path):
     controller = DesktopAppController(api_config_path=config_path)
     supported = list(official_llms()["Gemini"]["models"])
     assert controller.official_catalog["Gemini"]["models"] == supported
-    assert controller.official_model == supported[0]
+    assert controller.official_model in supported
+    # The new default catalog is retained; legacy 2.5 and unknown IDs are discarded.
+    assert supported == ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]
+    assert not any(model.lower().startswith("gemini-2.") for model in supported)
     assert "gemini-2.5-pro" not in controller.official_catalog["Gemini"]["models"]
     assert "gemini-2.5-flash" not in controller.official_catalog["Gemini"]["models"]
     assert "unrecognized-legacy-name" not in controller.official_catalog["Gemini"]["models"]
@@ -350,7 +423,7 @@ def test_api_sections_collapse_exclusively_and_gateway_fields_stay_in_api_cluste
     settings_body = source[source.index("def _settings(self):"):source.index("def _render_model_picker(self, parent):")]
     model_cluster = source[source.index("def _render_model_picker(self, parent):"):source.index("def _filtered_models(self):")]
     assert 'self._label(right, "Voice / TTS · độc lập với LLM")' in settings_body
-    assert 'values=["Dùng nguồn mặc định khả dụng", "TTS free (cục bộ)", "Endpoint riêng /audio/speech"]' in settings_body
+    assert '"gTTS (qua Internet)"' in settings_body and '"TTS free (cục bộ)"' in settings_body
     assert "self.tts_url_entry =" in settings_body and "self.tts_secret_entry =" in settings_body
     assert 'self._label(parent, "Viết kịch bản (LLM)")' in model_cluster
     assert all(token in model_cluster for token in ("self.url =", "self.model_name =", "self.secret_ref =", 'text="Lưu API bên thứ 3"'))
@@ -620,8 +693,8 @@ def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
     def fake_generator(config, request, *, tts_config=None, stage_callback=None, output_dir=None):
         calls["config"] = config; calls["request"] = request; calls["tts_config"] = tts_config
         if stage_callback:
-            stage_callback("script", "complete"); stage_callback("tts", "complete")
-        return {"ok": True, "audio_path": str(tmp_path / "voice.mp3"), "duration_seconds": 30, "text": "demo"}
+            stage_callback("script", "complete")
+        return {"ok": True, "script_text": "demo script", "text": "demo script"}
     result = controller.generate_audio(character="Nữ", ending="Open Ending", chapter_count=2, voice="Nam", service=fake_generator)
     assert result["ok"] is True
     assert calls["request"]["genres"] == ["Phiêu lưu"]
@@ -632,8 +705,19 @@ def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
     assert calls["tts_config"]["provider"]["vendor"] == "openai"  # an available default TTS source is selected
     assert calls["tts_config"]["mode"] == "default"
     assert controller.script_step_status == "Hoàn tất"
-    assert controller.tts_step_status == "Hoàn tất"
+    assert controller.tts_step_status == "Chờ bước 1"
+    assert controller.generated_script_text == "demo script"
     assert "token" not in calls["config"]
+    voice_file = tmp_path / "voice.mp3"
+    voice_file.write_bytes(b"safe-mock-audio")
+    def fake_voice(config, request, *, tts_config=None, stage_callback=None, output_dir=None):
+        calls["voice_request"] = request
+        stage_callback("tts", "running"); stage_callback("tts", "complete")
+        return {"ok": True, "audio_path": str(voice_file), "duration_seconds": 30}
+    exported = controller.export_voice(service=fake_voice)
+    assert exported["ok"] is True and exported["audio_path"] == str(voice_file.resolve())
+    assert calls["voice_request"]["script_text"] == "demo script"
+    assert controller.tts_step_status == "Hoàn tất" and controller.tts_progress == 1.0
     def fail(*args, **kwargs): raise RuntimeError("Kết nối bị từ chối.")
     try:
         controller.generate_audio(service=fail)
@@ -641,6 +725,78 @@ def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
         assert str(exc) == "Kết nối bị từ chối."
     else:
         raise AssertionError("generation errors must be visible")
+
+
+def test_gtts_provider_success_uses_safe_mock_and_selected_language(monkeypatch, tmp_path):
+    import io
+    import types
+    from src.backend import gtts_provider
+
+    monkeypatch.setattr(gtts_provider.importlib.util, "find_spec", lambda _name: object())
+    seen = {}
+    class StubTTS:
+        def __init__(self, *, text, lang, timeout):
+            seen.update(text=text, lang=lang, timeout=timeout)
+        def write_to_fp(self, stream): stream.write(b"mock-mp3")
+    monkeypatch.setitem(sys.modules, "gtts", types.SimpleNamespace(gTTS=StubTTS))
+    target = tmp_path / "voice.mp3"
+    result = gtts_provider.synthesize_preview("Xin chào", language="vi", output_path=target)
+    assert target.read_bytes() == b"mock-mp3"
+    assert Path(result["audio_path"]).is_absolute()
+    assert result["language"] == "vi"
+    assert seen == {"text": "Xin chào", "lang": "vi", "timeout": 15}
+
+
+def test_gtts_provider_reports_missing_network_and_timeout_safely(monkeypatch, tmp_path):
+    import sys
+    import types
+    from src.backend import gtts_provider
+
+    monkeypatch.setattr(gtts_provider.importlib.util, "find_spec", lambda _name: None)
+    try:
+        gtts_provider.synthesize_preview("text", output_path=tmp_path / "missing.mp3")
+    except RuntimeError as exc:
+        assert "thiếu thư viện gTTS" in str(exc)
+    else:
+        raise AssertionError("missing dependency must be reported")
+
+    monkeypatch.setattr(gtts_provider.importlib.util, "find_spec", lambda _name: object())
+    class FailingTTS:
+        failure = TimeoutError("sensitive-network-detail")
+        def __init__(self, **kwargs): pass
+        def write_to_fp(self, stream): raise self.failure
+    monkeypatch.setitem(sys.modules, "gtts", types.SimpleNamespace(gTTS=FailingTTS))
+    for failure, expected in [(TimeoutError("private detail"), "hết thời gian chờ"),
+                              (ConnectionError("private detail"), "kiểm tra kết nối mạng")]:
+        FailingTTS.failure = failure
+        try:
+            gtts_provider.synthesize_preview("text", output_path=tmp_path / "failed.mp3")
+        except RuntimeError as exc:
+            assert expected in str(exc)
+            assert "private detail" not in str(exc)
+        else:
+            raise AssertionError("network failure must be reported")
+
+
+def test_gtts_mode_integrates_with_step_two_audio_pipeline(monkeypatch, tmp_path):
+    from src.backend import audio_generation_service
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "in-memory-only")
+    monkeypatch.setattr(audio_generation_service, "_trim_audio_to_preview", lambda _path: 2.0)
+    def fake_synthesize(text, *, language, output_path):
+        output_path.write_bytes(b"mp3")
+        return {"language": language}
+    monkeypatch.setattr("src.backend.gtts_provider.synthesize_preview", fake_synthesize)
+    stages = []
+    result = audio_generation_service.generate_audio_preview(
+        {"provider": {"vendor": "anthropic", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}}, "model": "test-model"},
+        {"voice": "Nữ"}, tts_config={"mode": "gtts", "language": "vi"},
+        llm_call=lambda *args, **kwargs: {"choices": [{"message": {"content": "A short preview."}}]},
+        stage_callback=lambda stage, status: stages.append((stage, status)), output_dir=tmp_path)
+    assert result["ok"] and result["tts_source"] == "gtts"
+    assert result["tts_language"] == "vi"
+    assert Path(result["audio_path"]).read_bytes() == b"mp3"
+    assert Path(result["audio_path"]).is_absolute()
+    assert stages[-1] == ("tts", "complete")
 
 
 def test_free_tts_mode_is_passed_to_trial_generation_and_uses_local_engine(monkeypatch, tmp_path):
@@ -659,9 +815,22 @@ def test_free_tts_mode_is_passed_to_trial_generation_and_uses_local_engine(monke
         calls["tts_config"] = tts_config
         if stage_callback:
             stage_callback("script", "complete"); stage_callback("tts", "complete")
-        return {"ok": True, "audio_path": "preview.wav", "duration_seconds": 30, "tts_source": "free"}
+        return {"ok": True, "script_text": "preview script", "text": "preview script", "tts_source": "free"}
     result = controller.generate_audio(service=fake_generator, output_dir=tmp_path)
     assert result["ok"] is True and calls["tts_config"]["mode"] == "free"
+    controller.generated_script_text = "preview script"
+    controller.last_tts_config = calls["tts_config"]
+    controller.last_generation_request = {"voice": "Nam"}
+    (tmp_path / "preview.wav").write_bytes(b"safe")
+    voice_calls = {}
+    def fake_voice(config, request, *, tts_config=None, stage_callback=None, output_dir=None):
+        voice_calls["request"] = request
+        voice_calls["output_dir"] = output_dir
+        stage_callback("tts", "complete")
+        return {"ok": True, "audio_path": str(tmp_path / "preview.wav"), "tts_source": "free"}
+    controller.export_voice(service=fake_voice)
+    assert voice_calls["request"]["script_text"] == "preview script"
+    assert voice_calls["output_dir"] == tmp_path
 
     monkeypatch.setattr(audio_generation_service, "_synthesize_free", lambda text, voice, output_dir=None: (b"local-audio", "edge-tts · test"))
     monkeypatch.setattr(audio_generation_service, "_trim_audio_to_preview", lambda path: 30.0)
@@ -767,4 +936,246 @@ def test_render_model_picker_initializes_model_type_var_and_expands_on_click(mon
     assert app.controller.api_section is None
     assert app.gateway.packed is False
     assert app.gateway_toggle.options["text"].startswith("＋ ")
+
+
+def test_creative_support_agents_are_optional_stateless_and_useful():
+    from src.backend.creative_support_service import analyze_context, analyze_psychology, build_creative_guidance
+    context = analyze_context("Bình minh trên đảo, Lan tìm bản đồ", genre="Phiêu lưu")
+    assert context["agent"] == "context"
+    assert "bình minh" in context["guidance"]
+    assert "thể loại Phiêu lưu" in context["guidance"]
+    mind = analyze_psychology("Lan sợ hãi khi nghe tiếng động", character="Lan")
+    assert mind["agent"] == "psychology" and "sợ hãi" in mind["emotion"]
+    assert mind["pacing"]
+    only_context = build_creative_guidance("Cảnh đêm trong rừng", context_enabled=True, psychology_enabled=False)
+    assert [agent["agent"] for agent in only_context["agents"]] == ["context"]
+    assert "psychology" not in only_context["guidance"]
+    both = build_creative_guidance("Lan mừng khi trở về", character="Lan")
+    assert [agent["agent"] for agent in both["agents"]] == ["context", "psychology"]
+
+
+def test_generation_injects_optional_agent_guidance_and_tts_progress(tmp_path):
+    controller = DesktopAppController(api_config_path=tmp_path / "api.json")
+    controller.add_genre("Phiêu lưu")
+    controller.creative_brief = "Bình minh trên đảo, nhân vật tìm thấy bản đồ và cảm thấy sợ hãi."
+    controller.api_config_path.write_text(json.dumps({"providers": [{
+        "provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "anthropic",
+        "source_type": "official", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []
+    }]}), encoding="utf-8")
+    controller.official_configured = True
+    captured = {}
+    def fake_generator(_config, request, *, tts_config=None, stage_callback=None, output_dir=None):
+        captured["request"] = request
+        stage_callback("script", "running"); stage_callback("script", "complete")
+        return {"ok": True, "script_text": "demo script"}
+    result = controller.generate_audio(service=fake_generator)
+    assert result["ok"] is True
+    assert "Sub-agent Bối cảnh" in captured["request"]["creative_guidance"]
+    assert "Sub-agent Tâm lý" in captured["request"]["creative_guidance"]
+    assert controller.tts_progress == 0.0
+    voice_file = tmp_path / "agent-voice.mp3"
+    voice_file.write_bytes(b"voice")
+    def fake_voice(_config, request, *, tts_config=None, stage_callback=None, output_dir=None):
+        stage_callback("tts", "running")
+        assert controller.tts_progress == 0.5
+        stage_callback("tts", "complete")
+        return {"ok": True, "audio_path": str(voice_file)}
+    controller.export_voice(service=fake_voice)
+    assert controller.tts_progress == 1.0
+    controller.context_agent_enabled = False
+    controller.psychology_agent_enabled = True
+    controller.generate_audio(service=fake_generator)
+    assert "Sub-agent Bối cảnh" not in captured["request"]["creative_guidance"]
+    assert "Sub-agent Tâm lý" in captured["request"]["creative_guidance"]
+
+
+def test_audio_playback_checks_file_size_and_reports_play_errors(monkeypatch, tmp_path):
+    from src.frontend.app import VideDesktopApp
+    class Label:
+        def __init__(self): self.text = ""
+        def configure(self, **kwargs): self.text = kwargs.get("text", self.text)
+    app = VideDesktopApp.__new__(VideDesktopApp)
+    app.preview_label = Label()
+    assert app._play_audio_file("") is False
+    assert "đường dẫn" in app.preview_label.text
+    empty = tmp_path / "empty.mp3"
+    empty.write_bytes(b"")
+    assert app._play_audio_file(empty) is False
+    assert "thiếu hoặc rỗng" in app.preview_label.text
+    valid = tmp_path / "valid.mp3"
+    valid.write_bytes(b"mock-audio")
+    from src.backend import audio_playback_service
+    seen = {}
+    def fake_play(path):
+        seen["path"] = Path(path)
+        return str(Path(path).resolve())
+    monkeypatch.setattr(audio_playback_service, "play_audio_file", fake_play)
+    app.controller = type("Controller", (), {"voice_output_path": ""})()
+    assert app._play_audio_file(valid) is True
+    assert seen["path"] == valid.resolve()
+    assert app.controller.voice_output_path == str(valid.resolve())
+    monkeypatch.setattr(audio_playback_service, "play_audio_file", lambda _path: (_ for _ in ()).throw(RuntimeError("private device detail")))
+    assert app._play_audio_file(valid) is False
+    assert "Windows" in app.preview_label.text
+    assert "private device detail" not in app.preview_label.text
+
+
+def test_audio_pipeline_rejects_empty_gtts_and_missing_ffmpeg_format(monkeypatch, tmp_path):
+    from src.backend import audio_generation_service
+    from src.backend import gtts_provider
+    target = tmp_path / "empty.mp3"
+    monkeypatch.setattr(gtts_provider.importlib.util, "find_spec", lambda _name: object())
+    import types
+    class EmptyTTS:
+        def __init__(self, **_kwargs): pass
+        def write_to_fp(self, _stream): pass
+    monkeypatch.setitem(sys.modules, "gtts", types.SimpleNamespace(gTTS=EmptyTTS))
+    try:
+        gtts_provider.synthesize_preview("short text", output_path=target)
+    except RuntimeError as exc:
+        assert "gTTS" in str(exc) or "voice" in str(exc)
+    else:
+        raise AssertionError("empty synthesized output must be rejected")
+
+    unknown = tmp_path / "voice.ogg"
+    unknown.write_bytes(b"not-audio")
+    monkeypatch.setattr(audio_generation_service.shutil, "which", lambda _name: None)
+    try:
+        audio_generation_service._trim_audio_to_preview(unknown)
+    except RuntimeError as exc:
+        assert "ffmpeg" in str(exc).lower()
+        assert "not-audio" not in str(exc)
+    else:
+        raise AssertionError("unsupported format without ffmpeg must be reported")
+
+
+def test_script_then_voice_handler_updates_ui_and_reports_missing_output(monkeypatch, tmp_path):
+    from src.frontend.app import VideDesktopApp
+    class Widget:
+        def __init__(self): self.options = {}; self.text = ""
+        def configure(self, **kwargs): self.options.update(kwargs); self.text = kwargs.get("text", self.text)
+    app = VideDesktopApp.__new__(VideDesktopApp)
+    app.controller = DesktopAppController()
+    app.controller.generated_script_text = "sample story"
+    app.controller.last_generation_request = {"voice": "Nam"}
+    app.controller.api_config_path = tmp_path / "api.json"
+    app.controller.api_config_path.write_text(json.dumps({"providers": [{
+        "provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "anthropic",
+        "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []
+    }]}), encoding="utf-8")
+    app.controller.official_configured = True
+    app.config_test_status = Widget(); app.preview_label = Widget(); app.script_step_label = Widget(); app.tts_step_label = Widget()
+    app.export_voice_button = Widget(); app.tts_progress_bar = Widget()
+    play_calls = []
+    app._play_audio_file = lambda path: play_calls.append(path) or True
+    missing = tmp_path / "missing.mp3"
+    app.controller.generation_service = lambda *_args, **_kwargs: {"ok": True, "audio_path": str(missing)}
+    outcome = app._export_voice()
+    assert outcome["ok"] is False
+    assert "thiếu hoặc 0 byte" in outcome["error"]
+    assert "Bước 2" in app.config_test_status.text
+    assert play_calls == []  # failed export is never passed to the player
+
+
+def test_export_retains_canonical_path_and_play_button_uses_it_without_rerender(monkeypatch, tmp_path):
+    from src.frontend.app import VideDesktopApp
+    from src.backend import audio_playback_service
+
+    audio = tmp_path / "output voice.mp3"
+    audio.write_bytes(b"safe-mock")
+    app = VideDesktopApp.__new__(VideDesktopApp)
+    app.controller = type("Controller", (), {"voice_output_path": str(audio.resolve()), "preview_state": "paused",
+                                               "preview_position_seconds": 0, "preview_duration_seconds": 30})()
+    class Widget:
+        def __init__(self): self.text = ""
+        def configure(self, **kwargs): self.text = kwargs.get("text", self.text)
+    app.preview_label = Widget()
+    app.config_test_status = Widget()
+    app._render_screen = lambda: (_ for _ in ()).throw(AssertionError("playback must not re-render UI"))
+    seen = []
+    state = {"value": "stopped"}
+    def play(path): seen.append(Path(path).resolve()); state["value"] = "playing"; return str(Path(path).resolve())
+    def pause(): state["value"] = "paused"; return "paused"
+    def resume(): state["value"] = "playing"; return "playing"
+    monkeypatch.setattr(audio_playback_service, "play_audio_file", play)
+    monkeypatch.setattr(audio_playback_service, "get_playback_state", lambda: state["value"])
+    monkeypatch.setattr(audio_playback_service, "pause_audio", pause)
+    monkeypatch.setattr(audio_playback_service, "resume_audio", resume)
+    monkeypatch.setattr(audio_playback_service, "stop_audio", lambda: state.update(value="stopped") or "stopped")
+    app.preview_button = Widget()
+    assert app._toggle_preview() == "playing"
+    assert seen == [audio.resolve()]
+    assert app.controller.voice_output_path == str(audio.resolve())
+    assert "Đang phát" in app.preview_label.text
+    assert app._toggle_preview() == "paused"
+    assert "Tạm dừng" in app.preview_label.text
+    assert app._toggle_preview() == "playing"
+    assert seen == [audio.resolve()]  # resume, not a second open
+    assert app._stop_preview() == "stopped"
+    assert "Đã dừng" in app.preview_label.text
+    assert app._toggle_preview() == "playing"  # play again after stop
+    assert seen == [audio.resolve(), audio.resolve()]
+
+
+def test_social_post_controller_is_local_controlled_and_links_assets():
+    controller = DesktopAppController()
+    controller.generated_script_text = "Kịch bản thử"
+    controller.voice_output_path = "C:/voice.mp3"
+    post = controller.set_social_post("TikTok", "Tiêu đề", "Nội dung")
+    assert post["platform"] == "TikTok"
+    assert post["script"] == "Kịch bản thử" and post["voice_path"] == "C:/voice.mp3"
+    prepared = controller.social_action("prepare")
+    assert "chờ người dùng" in prepared["status"]
+    draft = controller.social_action("draft")
+    assert "cục bộ" in draft["status"]
+    not_published = controller.social_action("publish")
+    assert "Chưa đăng" in not_published["status"]
+
+
+def test_social_post_ui_exposes_platform_editor_preview_and_explicit_actions():
+    source = (Path(__file__).parents[2] / "src" / "frontend" / "app.py").read_text(encoding="utf-8")
+    channel = source[source.index("def _channel(self):"):source.index("def _bubble(self):")]
+    for token in ("Đăng lên MXH", "values=list(PLATFORMS)", "self.social_title_entry", "self.social_content_entry",
+                  "self.social_preview", "Xem trước / Chuẩn bị", "Lưu nháp cục bộ", "Đánh dấu đã xuất bản",
+                  "self.social_confirm_var", "self.controller.generated_script_text", "self.controller.voice_output_path"):
+        assert token in channel
+    assert '"Người dùng xác nhận đã xuất bản thủ công"' in channel
+    assert "upload" not in channel.lower()
+
+
+def test_backend_playback_controls_repeat_without_reopening_same_file(monkeypatch, tmp_path):
+    from src.backend import audio_playback_service as playback
+    audio = tmp_path / "repeat.mp3"
+    audio.write_bytes(b"mock")
+    playback._MCI_OPEN = False; playback._MCI_PATH = ""; playback._MCI_MODE = "stopped"
+    commands = []
+    monkeypatch.setattr(playback, "_mci_send", lambda command: commands.append(command) or 0)
+    modes = iter(["playing", "paused", "paused", "playing", "stopped"])
+    monkeypatch.setattr(playback, "_mci_query", lambda _command: next(modes))
+    assert playback.play_audio_file(audio) == str(audio.resolve())
+    assert playback.pause_audio() == "paused"
+    assert playback.resume_audio() == "playing"
+    # Same-file play while MCI is playing is idempotent, then stopped playback restarts.
+    monkeypatch.setattr(playback, "_mci_query", lambda _command: "playing")
+    playback.play_audio_file(audio)
+    assert len([cmd for cmd in commands if cmd.startswith("open ")]) == 1
+    assert playback.stop_audio() == "stopped"
+    assert playback.stop_audio() == "stopped"
+
+
+def test_tts_progress_bar_and_agent_controls_are_rendered_in_settings():
+    source = (Path(__file__).parents[2] / "src" / "frontend" / "app.py").read_text(encoding="utf-8")
+    settings = source[source.index("def _settings(self):"):source.index("def _render_model_picker(self, parent):")]
+    assert "self.tts_progress_bar = ctk.CTkProgressBar(self.page)" in settings
+    assert 'pack(fill="x", side="bottom"' in settings
+    assert 'text="Bối cảnh"' in settings and 'text="Tâm lý"' in settings
+    agent_area = settings[settings.index('self._label(right, "Agent hỗ trợ sáng tạo · tùy chọn")'):settings.index('self.run_test_button =')]
+    assert "CTkCheckBox" in agent_area and "CTkButton" not in agent_area
+    assert "CTkLabel" not in agent_area and "guidance" not in agent_area
+    assert 'text="Xuất voice · Bước 2"' in settings
+    assert "state=\"disabled\"" in settings
+    assert 'text="Chạy thử · Bước 1"' in settings
+    assert 'self.export_voice_button.configure(state="normal")' in source
+    footer = source[source.index("def _footer(self, back, forward):"):source.index("def _continue(self):")]
+    assert 'text="Tiếp tục →"' in footer
 

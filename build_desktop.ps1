@@ -58,8 +58,19 @@ $PyInstallerArgs += @(
     "--collect-all", "customtkinter",
     "--hidden-import", "src.backend",
     "--hidden-import", "src.backend.no_code_service",
+    "--hidden-import", "src.backend.creative_support_service",
+    "--hidden-import", "src.backend.audio_generation_service",
+    "--hidden-import", "src.backend.gtts_provider",
+    "--hidden-import", "src.backend.audio_playback_service",
+    "--hidden-import", "src.backend.social_post_service",
     "--hidden-import", "src.frontend"
 )
+$GttsCheck = & (Join-Path $RepoRoot ".venv\Scripts\python.exe") -c "import importlib.util; raise SystemExit(0 if importlib.util.find_spec('gtts') else 1)"
+if ($LASTEXITCODE -eq 0) {
+    $PyInstallerArgs += @("--collect-all", "gtts")
+} else {
+    Write-Warning "gTTS is not installed in .venv; the built app will show a Step 2 dependency message. Install gTTS to bundle TTS support."
+}
 $PyInstallerArgs += $AddDataArgs
 $PyInstallerArgs += $EntryPoint
 
