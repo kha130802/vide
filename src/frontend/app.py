@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 try:
@@ -15,13 +16,14 @@ from src.backend import (
     normalize_overview, resolve_resource, run_sample_scenario, validate_all_fixtures,
     validate_json_text, get_writable_data_dir,
 )
-from src.backend.api_config_service import official_llms, normalize_official_model_ids, save_api_provider
+from src.backend.api_config_service import official_llms, normalize_official_model_ids, save_api_provider, save_api_selection
 from src.backend.account_service import account_key, load_accounts, save_accounts
 from src.backend.audio_generation_service import generate_audio_preview
 from src.backend.creative_support_service import build_creative_guidance
 from src.backend.social_post_service import (PLATFORMS, build_post, post_preview, save_draft, transition_post,
     load_social_accounts, save_social_account, select_social_account, delete_social_account,
     suggested_title, default_schedule, validate_post)
+from src.backend.image_clip_service import IMAGE_MODES, load_image_config, save_image_config, validate_image, make_default_image, generate_image_from_story, build_final_clip
 
 TAB_TITLES = ("Chọn dạng", "Thiết lập & Nghe thử", "Channel")
 BASIC_GENRES = ("Phiêu lưu", "Kinh dị", "Tình cảm", "Hài hước", "Khoa học viễn tưởng", "Trinh thám")
@@ -38,9 +40,13 @@ def get_writable_config_path():
     return get_writable_data_dir() / "api_config.json"
 
 
+def get_audio_preferences_path():
+    return get_writable_data_dir() / "audio_preferences.json"
+
+
 class DesktopAppController:
     """Framework-neutral state/controller; safe for headless interaction tests."""
-    def __init__(self, *, account_config_path=None, api_config_path=None, social_accounts_path=None, social_posts_path=None) -> None:
+    def __init__(self, *, account_config_path=None, api_config_path=None, social_accounts_path=None, social_posts_path=None, image_config_path=None, audio_preferences_path=None) -> None:
         self.screen = "dashboard"
         self.genres: list[str] = []
         self.main_character = "Nam"
@@ -59,6 +65,7 @@ class DesktopAppController:
         self.gateway_secret_ref = ""
         self.gateway_configured = False
         self.voice_gender = "Nữ"
+        self.tts_voice_id = ""
         self.tts_provider_id = ""
         self.tts_url = ""
         self.tts_model = "tts-1"
@@ -84,6 +91,20 @@ class DesktopAppController:
         self.api_config_path = api_config_path
         self.social_accounts_path = social_accounts_path
         self.social_posts_path = social_posts_path
+        self.image_config_path = image_config_path
+        self.audio_preferences_path = audio_preferences_path
+        self.audio_preferences = self._load_audio_preferences()
+        self.image_config = load_image_config(image_config_path)
+        self.voice_gender = str(self.audio_preferences.get("voice", "Nữ"))
+        self.tts_language = str(self.audio_preferences.get("language", "vi"))
+        self.tts_mode = str(self.audio_preferences.get("mode", "default"))
+        self.tts_voice_id = str(self.audio_preferences.get("voice_id", ""))
+        self.image_mode = self.image_config["image_mode"]
+        self.static_image_path = self.image_config["static_image_path"]
+        self.generated_image_path = self.image_config["generated_image_path"]
+        default_clip = get_writable_data_dir() / "final_story_clip.mp4"
+        self.generated_clip_path = str(default_clip) if default_clip.is_file() and default_clip.stat().st_size > 0 else ""
+        self.clip_status = "Đã dựng clip" if self.generated_clip_path else "Chưa dựng clip"
         self.api_config_state = {}
         self.account_state = load_accounts(path=account_config_path)
         self.account_name = self.account_state["current"]
@@ -103,10 +124,10 @@ class DesktopAppController:
         self.social_status = "Chưa chuẩn bị"
         self.social_post: dict[str, Any] | None = None
         self.social_draft_path = None
-        self.social_accounts_path = None
-        self.social_accounts_state = load_social_accounts()
+        self.social_accounts_state = load_social_accounts(self.social_accounts_path)
         self.social_account_id = self.social_accounts_state["current"]
         self.social_check_result: dict[str, Any] | None = None
+        self._social_checked_signature = ""
         self.social_schedule = default_schedule()
         self.social_config_path = None
         try:
@@ -121,7 +142,7 @@ class DesktopAppController:
                     self.gateway_secret_ref = provider.get("auth", {}).get("secret_ref", "")
                     self.gateway_url = provider.get("base_url", "")
                     models = provider.get("models", [])
-                    self.gateway_model = models[0].get("model_id", "") if models else ""
+                    self.gateway_model = str(provider.get("selected_model_id") or (models[0].get("model_id", "") if models else ""))
                 elif pid.startswith("official_"):
                     vendor = provider.get("vendor")
                     llm_name = next((name for name, meta in official_llms().items() if meta["vendor"] == vendor), None)
@@ -164,6 +185,46 @@ class DesktopAppController:
         except (OSError, ValueError, TypeError):
             pass
 
+    def _load_audio_preferences(self):
+        import json
+        path = self.audio_preferences_path or get_audio_preferences_path()
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def save_audio_preferences(self, *, voice=None, language=None, mode=None, voice_id=None):
+        import json
+        from src.backend.api_config_service import _atomic_write_json
+        if voice is not None: self.voice_gender = str(voice)
+        if language is not None: self.tts_language = str(language)
+        if mode is not None: self.tts_mode = str(mode)
+        if voice_id is not None: self.tts_voice_id = str(voice_id)
+        path = Path(self.audio_preferences_path or get_audio_preferences_path())
+        data = {"voice": self.voice_gender, "language": self.tts_language, "mode": self.tts_mode,
+                "voice_id": self.tts_voice_id}
+        _atomic_write_json(path, data)
+        self.audio_preferences = data
+        return data
+
+    def save_aux_api(self, kind, *, url, model, secret_ref, config_path=None):
+        """Persist image/social provider metadata without replacing other API providers."""
+        from src.backend.api_config_service import save_api_provider
+        groups = {"image": "image_video", "social": "assistant_chat"}
+        if kind not in groups: raise ValueError("Nhóm API không hợp lệ.")
+        group = groups[kind]
+        provider_id = "desktop_image_genai" if kind == "image" else "desktop_social_api"
+        label = "GenAI hình ảnh" if kind == "image" else "MXH · đăng bài"
+        result = save_api_provider({"provider_id": provider_id, "display_name": label,
+            "vendor": "custom_" + kind, "source_type": "third_party_gateway", "base_url": str(url).strip(),
+            "capability_groups": [group], "auth": {"secret_ref": str(secret_ref).strip(), "auth_scheme": "bearer"},
+            "models": [{"model_id": str(model).strip(), "capability_group": group, "roles": ["image_generation" if kind == "image" else "publish"]}],
+            "priority": 3, "enabled": True}, config_path=config_path or self.api_config_path)
+        if not result.get("ok"):
+            return {"ok": False, "error": result.get("error", "Không lưu được cấu hình API.")}
+        return result
+
     def select_account(self, name, *, path=None):
         value = str(name).strip()
         if not value: raise ValueError("Tên account không được để trống")
@@ -195,7 +256,7 @@ class DesktopAppController:
                 self.gateway_secret_ref = provider.get("auth", {}).get("secret_ref", "")
                 self.gateway_url = provider.get("base_url", "")
                 models = provider.get("models", [])
-                self.gateway_model = models[0].get("model_id", "") if models else ""
+                self.gateway_model = str(provider.get("selected_model_id") or (models[0].get("model_id", "") if models else ""))
             elif pid.startswith("official_"):
                 vendor = provider.get("vendor")
                 llm_name = next((name for name, meta in official_llms().items() if meta["vendor"] == vendor), None)
@@ -325,7 +386,8 @@ class DesktopAppController:
         provider_config, tts_provider = self._generation_config()
         tts_config = dict(self.last_tts_config or {"provider": tts_provider, "model": self.tts_model, "mode": self.tts_mode, "language": self.tts_language})
         tts_config.update({"mode": self.tts_mode, "language": self.tts_language, "model": self.tts_model})
-        request = {**self.last_generation_request, "_step": "voice", "script_text": self.generated_script_text}
+        request = {**self.last_generation_request, "_step": "voice", "script_text": self.generated_script_text,
+                   "voice": self.voice_gender or self.last_generation_request.get("voice", "Nữ")}
         self.tts_step_status = "Đang chạy"
         self.tts_progress = 0.0
         def update_stage(stage, status):
@@ -373,6 +435,67 @@ class DesktopAppController:
         if callback: callback("tts", "complete", 1.0)
         return {**result, "audio_path": self.voice_output_path, "ok": True}
 
+    def set_image_mode(self, mode, *, static_image_path=None):
+        if mode not in IMAGE_MODES:
+            raise ValueError("Chế độ ảnh không hợp lệ.")
+        if static_image_path is not None:
+            self.static_image_path = str(static_image_path or "")
+        self.image_mode = mode
+        self.image_config = save_image_config(image_mode=mode, static_image_path=self.static_image_path,
+            generated_image_path=self.generated_image_path, path=self.image_config_path)
+        return self.image_config
+
+    def choose_static_image(self, path):
+        image = validate_image(path)
+        self.static_image_path = str(image)
+        self.image_mode = "Ảnh tĩnh"
+        self.image_config = save_image_config(image_mode=self.image_mode, static_image_path=self.static_image_path,
+            generated_image_path=self.generated_image_path, path=self.image_config_path)
+        return self.static_image_path
+
+    def _selected_image_path(self):
+        if self.image_mode == "Ảnh tĩnh":
+            if not self.static_image_path:
+                from src.backend.paths import get_writable_data_dir
+                self.static_image_path = str(make_default_image(get_writable_data_dir() / "default_story_background.bmp"))
+                self.image_config = save_image_config(image_mode=self.image_mode, static_image_path=self.static_image_path,
+                    generated_image_path=self.generated_image_path, path=self.image_config_path)
+            return str(validate_image(self.static_image_path))
+        if self.generated_image_path and Path(self.generated_image_path).is_file() and Path(self.generated_image_path).stat().st_size > 0:
+            return str(validate_image(self.generated_image_path))
+        provider_config, _ = self._generation_config()
+        from src.backend.paths import get_writable_data_dir
+        target = get_writable_data_dir() / "generated_story_image.png"
+        result = generate_image_from_story(provider=provider_config["provider"], model=provider_config["model"],
+            script=self.generated_script_text, prompt=self.image_config.get("image_prompt", ""), output_path=target)
+        self.generated_image_path = str(result)
+        self.image_config = save_image_config(image_mode=self.image_mode, generated_image_path=self.generated_image_path,
+            path=self.image_config_path)
+        return self.generated_image_path
+
+    def build_clip(self, *, service=None, output_path=None):
+        if not self.voice_output_path:
+            self.clip_status = "Thất bại"
+            raise RuntimeError("Chưa có voice hợp lệ; hãy xuất voice trước khi dựng clip.")
+        try:
+            image_path = self._selected_image_path()
+            if output_path is None:
+                from src.backend.paths import get_writable_data_dir
+                output_path = get_writable_data_dir() / "final_story_clip.mp4"
+            result = (service or build_final_clip)(voice_path=self.voice_output_path, image_path=image_path, output_path=output_path)
+            clip = Path(result).expanduser().resolve()
+            if not clip.is_file() or clip.stat().st_size <= 0:
+                raise RuntimeError("Clip cuối cùng không tồn tại hoặc có kích thước 0 byte.")
+            self.generated_clip_path = str(clip)
+            self.clip_status = "Đã dựng clip"
+            return self.generated_clip_path
+        except Exception as exc:
+            self.generated_clip_path = ""
+            self.clip_status = "Thất bại"
+            message = str(exc)
+            safe = message if message.startswith(("Tệp ", "Không ", "Chưa ", "Ảnh GenAI", "Quá thời gian", "ffmpeg")) else "Không thể dựng clip; kiểm tra nguồn ảnh, voice và ffmpeg."
+            raise RuntimeError(safe) from None
+
     def set_social_post(self, platform, title, content, *, scheduled_at=None, account_id=None):
         self.social_platform = str(platform)
         self.social_title = str(title)
@@ -380,14 +503,14 @@ class DesktopAppController:
         if scheduled_at is not None: self.social_schedule = str(scheduled_at)
         if account_id is not None: self.social_account_id = str(account_id)
         self.social_post = build_post(platform, title, content, script=self.generated_script_text,
-            voice_path=self.voice_output_path, account_id=self.social_account_id, scheduled_at=self.social_schedule)
+            voice_path=self.voice_output_path, clip_path=self.generated_clip_path, account_id=self.social_account_id, scheduled_at=self.social_schedule)
         self.social_status = "Bản nháp · chưa đăng"
         return self.social_post
 
-    def manage_social_account(self, action, *, name="", platform=None, account_id=None, secret_ref=""):
+    def manage_social_account(self, action, *, name="", platform=None, account_id=None, secret_ref="", api_endpoint=""):
         path = self.social_accounts_path
         if action == "save":
-            state = save_social_account(name, platform or self.social_platform, account_id=account_id or "", secret_ref=secret_ref, path=path)
+            state = save_social_account(name, platform or self.social_platform, account_id=account_id or "", secret_ref=secret_ref, api_endpoint=api_endpoint, path=path)
         elif action == "select":
             state = select_social_account(account_id or "", path=path)
         elif action == "delete":
@@ -398,22 +521,38 @@ class DesktopAppController:
         self.social_account_id = state["current"]
         return state
 
+    def _social_signature(self, candidate):
+        import json
+        return json.dumps({"post": candidate, "script": self.generated_script_text, "voice": self.voice_output_path,
+                           "clip": self.generated_clip_path, "image_mode": self.image_mode,
+                           "static_image": self.static_image_path, "generated_image": self.generated_image_path,
+                           "account_id": self.social_account_id}, ensure_ascii=False, sort_keys=True)
+
     def check_social_post(self, post=None):
         candidate = post or self.social_post or self.set_social_post(self.social_platform, self.social_title, self.social_content)
         account = next((item for item in self.social_accounts_state["accounts"] if item["id"] == candidate.get("account_id")), None)
-        result = validate_post(candidate, script=self.generated_script_text, voice_path=self.voice_output_path, account=account)
+        image_path = self.generated_image_path if self.image_mode == "Ảnh GenAI" else self.static_image_path
+        result = validate_post(candidate, script=self.generated_script_text, voice_path=self.voice_output_path,
+                               clip_path=self.generated_clip_path, image_path=image_path, account=account)
         self.social_check_result = result
+        self._social_checked_signature = self._social_signature(candidate) if result["ok"] else ""
         return result
 
     def social_action(self, action):
         post = self.social_post or self.set_social_post(self.social_platform, self.social_title, self.social_content)
         if action == "publish":
+            signature = self._social_signature(post)
+            if self._social_checked_signature != signature:
+                check = {"ok": False, "issues": ["Hãy chạy kiểm tra nhẹ cho nội dung hiện tại trước khi bấm Đăng."]}
+                self.social_check_result = check
+                self.social_status = "Chưa đăng · kiểm tra chưa hoàn tất"
+                return {**post, "status": self.social_status, "check": check}
             check = self.check_social_post(post)
             if not check["ok"]:
                 self.social_status = "Chưa đăng · kiểm tra chưa hoàn tất"
                 return {**post, "status": self.social_status, "check": check}
             # Explicit user click is recorded locally. No platform API is called.
-            self.social_status = "Đã xác nhận đăng · chưa tích hợp tải lên nền tảng"
+            self.social_status = "Người dùng xác nhận đã xuất bản thủ công · chưa tích hợp tải lên nền tảng"
             post = {**post, "status": self.social_status, "check": check}
         elif action == "check":
             post = {**post, "check": self.check_social_post(post)}
@@ -533,10 +672,19 @@ class DesktopAppController:
         if self.official_model not in available: self.official_model = available[0]
         return list(available)
 
+    def _persist_official_selection(self):
+        meta = official_llms()[self.official_llm]
+        provider_id = f"official_{meta['vendor']}" if self.account_name == "Default" else f"official_{meta['vendor']}_{account_key(self.account_name)}"
+        entries = [{"model_id": item, "capability_group": "llm", "roles": ["writer", "memory_summary", "orchestrator"],
+                    **({"is_custom": True} if item not in meta["models"] else {})}
+                   for item in self.official_catalog[self.official_llm]["models"]]
+        return save_api_selection(provider_id, self.official_model, entries, config_path=self.api_config_path)
+
     def set_official_model(self, model, *, filter_type="All models"):
         available = self.official_catalog.get(self.official_llm, {}).get("models", ())
         if model not in available: raise ValueError("Model không thuộc LLM đã chọn")
         self.official_model, self.official_filter = model, filter_type
+        self._persist_official_selection()
         return model
 
     def add_official_model(self, model):
@@ -545,6 +693,7 @@ class DesktopAppController:
         models = self.official_catalog[self.official_llm]["models"]
         if name not in models: models.append(name)
         self.official_model = name
+        self._persist_official_selection()
         return list(models)
 
     def save_official_api(self, secret_ref, *, config_path=None):
@@ -561,8 +710,9 @@ class DesktopAppController:
             "models": [{"model_id": model, "capability_group": "llm", "roles": ["writer", "memory_summary", "orchestrator"],
                         **({"is_custom": True} if model not in meta["models"] else {})}
                        for model in self.official_catalog[self.official_llm]["models"]],
+            "selected_model_id": self.official_model,
             "priority": 1, "enabled": True,
-        }, config_path=config_path)
+        }, config_path=config_path or self.api_config_path)
         if result.get("ok"):
             self.official_secret_ref = result.get("secret_ref", credential)
             self.official_configured = True
@@ -581,8 +731,9 @@ class DesktopAppController:
             "vendor": "custom_gateway", "source_type": "third_party_gateway", "base_url": self.gateway_url,
             "capability_groups": ["llm"], "auth": {"secret_ref": self.gateway_secret_ref, "auth_scheme": "bearer"},
             "models": [{"model_id": self.gateway_model, "capability_group": "llm", "roles": ["writer", "memory_summary", "orchestrator"]}],
+            "selected_model_id": self.gateway_model,
             "priority": 2, "enabled": True,
-        }, config_path=config_path)
+        }, config_path=config_path or self.api_config_path)
         if result.get("ok"):
             self.gateway_secret_ref = result.get("secret_ref", self.gateway_secret_ref)
             self.gateway_configured = True
@@ -724,6 +875,10 @@ class VideDesktopApp:
         ctk.CTkSegmentedButton(left, values=["Bad Ending", "Open Ending", "Good Ending"], variable=self.ending, command=lambda value: setattr(self.controller, "ending", value)).pack(fill="x", padx=16)
         self._label(left, "Số chương"); self.chapter = ctk.CTkEntry(left, width=130); self.chapter.insert(0, str(self.controller.chapter_count)); self.chapter.pack(anchor="w", padx=16, pady=(0, 14))
         self._render_model_picker(right)
+        if self.controller.api_section is None:
+            self.controller.select_api_section("official")
+        self._apply_api_section()
+        self._render_aux_api_setup(right)
         self.config_test_status = ctk.CTkLabel(right, text="Chạy thử gồm hai bước độc lập.", anchor="w", text_color=self.colors["muted"], wraplength=390)
         self.config_test_status.pack(fill="x", padx=16, pady=(2, 4))
         self.script_step_label = ctk.CTkLabel(right, text="Bước 1: Viết kịch bản (LLM) · Chưa chạy", anchor="w", text_color=self.colors["muted"], wraplength=390)
@@ -741,10 +896,12 @@ class VideDesktopApp:
         self.export_voice_button = ctk.CTkButton(right, text="Xuất voice · Bước 2", command=self._export_voice, state="disabled")
         self.export_voice_button.pack(anchor="w", padx=16, pady=(0, 8))
         self._label(right, "Voice / TTS · độc lập với LLM")
-        self.tts_mode = ctk.StringVar(value="Dùng nguồn mặc định khả dụng")
+        mode_labels = {"default": "Dùng nguồn mặc định khả dụng", "gtts": "gTTS (qua Internet)", "free": "TTS free (cục bộ)", "custom": "Endpoint riêng /audio/speech"}
+        self.tts_mode = ctk.StringVar(value=mode_labels.get(self.controller.tts_mode, mode_labels["default"]))
         ctk.CTkOptionMenu(right, values=["Dùng nguồn mặc định khả dụng", "gTTS (qua Internet)", "TTS free (cục bộ)", "Endpoint riêng /audio/speech"], variable=self.tts_mode, command=self._tts_mode_changed).pack(fill="x", padx=16, pady=3)
-        self.tts_language = ctk.StringVar(value="Tiếng Việt · vi")
-        ctk.CTkOptionMenu(right, values=["Tiếng Việt · vi", "English · en", "Français · fr", "日本語 · ja", "한국어 · ko", "中文 · zh-CN", "Español · es", "Deutsch · de"], variable=self.tts_language, command=self._tts_language_changed).pack(fill="x", padx=16, pady=(2, 4))
+        language_labels = {"vi": "Tiếng Việt · vi", "en": "English · en", "fr": "Français · fr", "ja": "日本語 · ja", "ko": "한국어 · ko", "zh-CN": "中文 · zh-CN", "es": "Español · es", "de": "Deutsch · de"}
+        self.tts_language = ctk.StringVar(value=language_labels.get(self.controller.tts_language, "Tiếng Việt · vi"))
+        ctk.CTkOptionMenu(right, values=list(language_labels.values()), variable=self.tts_language, command=self._tts_language_changed).pack(fill="x", padx=16, pady=(2, 4))
         self.tts_free_status = ctk.CTkLabel(right, text="TTS free: phát hiện engine khi chạy thử.", text_color=self.colors["muted"])
         self.tts_free_status.pack(anchor="w", padx=16, pady=(0, 3))
         self.tts_config_panel = ctk.CTkFrame(right, fg_color=self.colors["soft"], corner_radius=10)
@@ -753,9 +910,11 @@ class VideDesktopApp:
         self.tts_secret_entry = ctk.CTkEntry(self.tts_config_panel, placeholder_text="API key hoặc secret_ref riêng cho TTS", show="•"); self.tts_secret_entry.pack(fill="x", padx=8, pady=3)
         ctk.CTkButton(self.tts_config_panel, text="Lưu nguồn Voice / TTS an toàn", command=self._save_tts).pack(anchor="w", padx=8, pady=4)
         self.tts_status = ctk.CTkLabel(self.tts_config_panel, text="TTS riêng chưa cấu hình", text_color=self.colors["muted"]); self.tts_status.pack(anchor="w", padx=8, pady=(0, 6))
-        self.tts_config_panel.pack_forget()
-        self._label(right, "Giọng nghe thử"); self.voice = ctk.StringVar(value=self.controller.voice_gender)
-        ctk.CTkSegmentedButton(right, values=["Nam", "Nữ"], variable=self.voice, command=lambda value: setattr(self.controller, "voice_gender", value)).pack(anchor="center", padx=16, pady=4)
+        self.tts_config_panel.pack(fill="x", padx=14, pady=(0, 5))
+        self._label(right, "Chọn voice · giọng xuất")
+        self.voice = ctk.StringVar(value=self.controller.voice_gender)
+        ctk.CTkSegmentedButton(right, values=["Nam", "Nữ"], variable=self.voice, command=self._voice_changed).pack(anchor="center", padx=16, pady=4)
+        ctk.CTkLabel(right, text="Ngôn ngữ TTS và voice được giữ khi chuyển trang / mở lại ứng dụng.", text_color=self.colors["muted"]).pack(anchor="w", padx=16, pady=(0, 3))
         player = ctk.CTkFrame(right, fg_color=self.colors["soft"], corner_radius=14); player.pack(fill="x", padx=14, pady=(6, 8))
         ctk.CTkLabel(player, text="Nghe thử · 00:27–00:30", font=ctk.CTkFont(size=15, weight="bold"), text_color=self.colors["text"]).pack(pady=(10, 2))
         self.progress = ctk.CTkProgressBar(player); self.progress.pack(fill="x", padx=16, pady=7)
@@ -770,6 +929,29 @@ class VideDesktopApp:
         self.tts_progress_bar.pack(fill="x", side="bottom", pady=(0, 4))
         self.tts_progress_bar.set(self.controller.tts_progress)
         self._footer(self._dashboard, self._continue); self._bubble()
+
+    def _render_aux_api_setup(self, parent):
+        self._label(parent, "Setup API · hình ảnh GenAI / MXH (tuỳ chọn)")
+        self.aux_api_status = ctk.CTkLabel(parent, text="Cấu hình được lưu riêng theo từng thành phần.", text_color=self.colors["muted"])
+        self.aux_api_status.pack(anchor="w", padx=16, pady=(0, 3))
+        self.image_api_url = ctk.CTkEntry(parent, placeholder_text="URL API hình ảnh GenAI"); self.image_api_url.pack(fill="x", padx=16, pady=2)
+        self.image_api_model = ctk.CTkEntry(parent, placeholder_text="Model hình ảnh"); self.image_api_model.pack(fill="x", padx=16, pady=2)
+        self.image_api_secret = ctk.CTkEntry(parent, placeholder_text="Secret ref hình ảnh (env:... / secretstore:...)", show="•"); self.image_api_secret.pack(fill="x", padx=16, pady=2)
+        ctk.CTkButton(parent, text="Lưu API hình ảnh", command=lambda: self._save_aux_api("image")).pack(anchor="w", padx=16, pady=2)
+        self.social_api_url = ctk.CTkEntry(parent, placeholder_text="URL API MXH / đăng bài (tuỳ chọn)"); self.social_api_url.pack(fill="x", padx=16, pady=2)
+        self.social_api_model = ctk.CTkEntry(parent, placeholder_text="Model / phiên bản API MXH"); self.social_api_model.pack(fill="x", padx=16, pady=2)
+        self.social_api_secret = ctk.CTkEntry(parent, placeholder_text="Secret ref MXH (env:... / secretstore:...)", show="•"); self.social_api_secret.pack(fill="x", padx=16, pady=2)
+        ctk.CTkButton(parent, text="Lưu API MXH", command=lambda: self._save_aux_api("social")).pack(anchor="w", padx=16, pady=(2, 8))
+
+    def _save_aux_api(self, kind):
+        url_entry, model_entry, secret_entry = ((self.image_api_url, self.image_api_model, self.image_api_secret) if kind == "image" else (self.social_api_url, self.social_api_model, self.social_api_secret))
+        result = self.controller.save_aux_api(kind, url=url_entry.get(), model=model_entry.get(), secret_ref=secret_entry.get())
+        if result.get("ok"):
+            secret_entry.delete(0, "end")
+            self.aux_api_status.configure(text="Đã lưu an toàn; secret không hiển thị.", text_color="#36a269")
+        else:
+            self.aux_api_status.configure(text=result.get("error", "Không lưu được cấu hình."), text_color="#d34b52")
+        return result
 
     def _render_model_picker(self, parent):
         self._label(parent, "Viết kịch bản (LLM)")
@@ -817,11 +999,16 @@ class VideDesktopApp:
         self.official_status.pack(anchor="w", padx=16, pady=3)
         ctk.CTkButton(parent, text="Lưu API chính hãng", command=self._save_official).pack(anchor="w", padx=16, pady=(2, 8))
 
+    def _voice_changed(self, value):
+        self.controller.save_audio_preferences(voice=value)
+        return value
+
     def _tts_language_changed(self, value):
-        self.controller.tts_language = str(value).rsplit("·", 1)[-1].strip()
+        self.controller.save_audio_preferences(language=str(value).rsplit("·", 1)[-1].strip())
 
     def _tts_mode_changed(self, value):
-        self.controller.tts_mode = "gtts" if value == "gTTS (qua Internet)" else "free" if value == "TTS free (cục bộ)" else "custom" if value == "Endpoint riêng /audio/speech" else "default"
+        mode = "gtts" if value == "gTTS (qua Internet)" else "free" if value == "TTS free (cục bộ)" else "custom" if value == "Endpoint riêng /audio/speech" else "default"
+        self.controller.save_audio_preferences(mode=mode)
         if hasattr(self, "tts_free_status"):
             if self.controller.tts_mode == "gtts":
                 self.tts_free_status.configure(text="gTTS cần Internet; dùng giọng/ngôn ngữ đã chọn và có giới hạn thời gian.", text_color=self.colors["muted"])
@@ -846,7 +1033,7 @@ class VideDesktopApp:
             "capability_groups": ["tts"], "auth": {"secret_ref": self.controller.tts_secret_ref, "auth_scheme": "bearer"},
             "models": [{"model_id": self.controller.tts_model, "capability_group": "tts", "roles": ["tts_preview", "tts_full"]}],
             "priority": 1, "enabled": True,
-        })
+        }, config_path=self.controller.api_config_path)
         self.controller.tts_configured = bool(result.get("ok"))
         self.controller.tts_provider_id = result.get("provider_id", "") if result.get("ok") else ""
         if result.get("ok"):
@@ -967,10 +1154,12 @@ class VideDesktopApp:
         if hasattr(self, "preview_label"):
             label = {"playing": "Đang phát", "paused": "Tạm dừng", "finished": "Đã dừng"}[mapped]
             self.preview_label.configure(text=f"{label} · voice đã xuất")
-        if mapped == "playing" and hasattr(self, "root"):
+        if mapped == "playing" and hasattr(self, "root") and not getattr(self, "_playback_poll_pending", False):
+            self._playback_poll_pending = True
             self.root.after(500, self._refresh_playback_status)
 
     def _refresh_playback_status(self):
+        self._playback_poll_pending = False
         if not self.controller.voice_output_path or not hasattr(self, "preview_label"):
             return
         try:
@@ -1163,19 +1352,49 @@ class VideDesktopApp:
                 self.preview_label.configure(text="Điền URL, Model và lưu API key/secret_ref an toàn trước khi tiếp tục."); return
         self._channel()
 
+    def _back_to_settings(self):
+        self.controller.navigate("settings")
+        self._settings()
+
     def _channel(self):
         self.controller.navigate("channel"); self._clear(); self._heading("Đăng lên MXH", "Soạn, xem trước và kiểm tra từng bước. Không tải lên tự động.")
         card = ctk.CTkFrame(self.page, fg_color=self.colors["card"], corner_radius=18); card.pack(fill="both", expand=True, pady=(0, 6))
         form = ctk.CTkFrame(card, fg_color="transparent"); form.pack(fill="both", expand=True, padx=16, pady=10)
         ctk.CTkLabel(form, text="Nền tảng", text_color=self.colors["text"]).pack(anchor="w", pady=(2, 3))
         self.social_platform_var = ctk.StringVar(value=self.controller.social_platform)
-        ctk.CTkOptionMenu(form, values=list(PLATFORMS), variable=self.social_platform_var, command=self._social_refresh).pack(fill="x", pady=(0, 7))
+        ctk.CTkOptionMenu(form, values=list(PLATFORMS), variable=self.social_platform_var, command=self._social_refresh).pack(fill="x", pady=(0, 5))
+        account_ids = [item["id"] for item in self.controller.social_accounts_state["accounts"]]
+        self.social_account_var = ctk.StringVar(value=self.controller.social_account_id)
+        account_row = ctk.CTkFrame(form, fg_color="transparent"); account_row.pack(fill="x", pady=(0, 5))
+        self.social_account_menu = ctk.CTkOptionMenu(account_row, values=account_ids or ["(Chưa có tài khoản)"], variable=self.social_account_var, command=self._social_account_changed)
+        self.social_account_menu.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(account_row, text="+ Tài khoản", width=95, command=self._social_add_account).pack(side="left", padx=4)
+        ctk.CTkButton(account_row, text="Cập nhật", width=85, command=self._social_update_account).pack(side="left", padx=4)
+        ctk.CTkButton(account_row, text="Xóa tài khoản", width=100, command=self._social_delete_account).pack(side="left")
         ctk.CTkLabel(form, text="Tiêu đề", text_color=self.colors["text"]).pack(anchor="w")
-        self.social_title_entry = ctk.CTkEntry(form, placeholder_text="Tiêu đề bài đăng"); self.social_title_entry.pack(fill="x", pady=(2, 6))
-        self.social_title_entry.insert(0, self.controller.social_title)
+        self.social_title_entry = ctk.CTkEntry(form, placeholder_text="Tiêu đề bài đăng"); self.social_title_entry.pack(fill="x", pady=(2, 4))
+        self.social_title_entry.insert(0, self.controller.social_title or suggested_title(self.controller.generated_script_text, self.controller.creative_brief, self.controller.social_content))
+        schedule_row = ctk.CTkFrame(form, fg_color="transparent"); schedule_row.pack(fill="x", pady=(0, 5))
+        ctk.CTkLabel(schedule_row, text="Lịch đăng (ISO, giờ địa phương)").pack(side="left", padx=(0, 8))
+        self.social_schedule_entry = ctk.CTkEntry(schedule_row, placeholder_text="YYYY-MM-DDTHH:MM")
+        self.social_schedule_entry.insert(0, self.controller.social_schedule)
+        self.social_schedule_entry.pack(side="left", fill="x", expand=True)
         ctk.CTkLabel(form, text="Nội dung", text_color=self.colors["text"]).pack(anchor="w")
         self.social_content_entry = ctk.CTkTextbox(form, height=90, wrap="word"); self.social_content_entry.pack(fill="x", pady=(2, 6))
         if self.controller.social_content: self.social_content_entry.insert("1.0", self.controller.social_content)
+        ctk.CTkLabel(form, text="Nguồn hình ảnh", text_color=self.colors["text"]).pack(anchor="w")
+        self.image_mode_var = ctk.StringVar(value=self.controller.image_mode)
+        ctk.CTkSegmentedButton(form, values=list(IMAGE_MODES), variable=self.image_mode_var, command=self._image_mode_changed).pack(fill="x", pady=(2, 4))
+        image_row = ctk.CTkFrame(form, fg_color="transparent"); image_row.pack(fill="x", pady=(0, 5))
+        self.static_image_label = ctk.CTkLabel(image_row, text=self.controller.static_image_path or "Ảnh nền mặc định sẽ được tạo nếu chưa chọn file.", text_color=self.colors["muted"])
+        self.static_image_label.pack(side="left", fill="x", expand=True, anchor="w")
+        ctk.CTkButton(image_row, text="Chọn ảnh tĩnh…", command=self._choose_static_image).pack(side="right", padx=(5, 0))
+        ctk.CTkLabel(form, text="Phần xem video để kiểm tra · clip cuối cùng", text_color=self.colors["text"]).pack(anchor="w")
+        self.clip_info_label = ctk.CTkLabel(form, text=self._clip_display_text(), text_color=self.colors["muted"], anchor="w", justify="left", wraplength=850)
+        self.clip_info_label.pack(fill="x", pady=(2, 3))
+        clip_actions = ctk.CTkFrame(form, fg_color="transparent"); clip_actions.pack(fill="x", pady=(0, 5))
+        ctk.CTkButton(clip_actions, text="Dựng / Làm mới clip", command=self._build_clip).pack(side="left", padx=(0, 5))
+        ctk.CTkButton(clip_actions, text="Xem / Mở clip", command=self._open_clip).pack(side="left", padx=5)
         linked = "Kịch bản: có" if self.controller.generated_script_text else "Kịch bản: chưa có"
         linked += " · Voice: có" if self.controller.voice_output_path else " · Voice: chưa có"
         ctk.CTkLabel(form, text=linked, text_color=self.colors["muted"]).pack(anchor="w", pady=(0, 5))
@@ -1184,16 +1403,124 @@ class VideDesktopApp:
         actions = ctk.CTkFrame(form, fg_color="transparent"); actions.pack(fill="x", pady=(5, 0))
         ctk.CTkButton(actions, text="Xem trước / Chuẩn bị", command=self._social_prepare).pack(side="left", padx=(0, 5))
         ctk.CTkButton(actions, text="Lưu nháp cục bộ", command=self._social_draft).pack(side="left", padx=5)
+        ctk.CTkButton(actions, text="Kiểm tra trước khi đăng", command=self._social_check).pack(side="left", padx=5)
         self.social_confirm_var = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(form, text="Tôi đã tự đăng trên nền tảng và xác nhận đánh dấu trạng thái", variable=self.social_confirm_var).pack(anchor="w", pady=(5, 0))
+        ctk.CTkCheckBox(form, text="Tôi xác nhận thao tác Đăng là do tôi chủ động bấm", variable=self.social_confirm_var).pack(anchor="w", pady=(5, 0))
+        ctk.CTkButton(actions, text="Đăng", command=self._social_publish).pack(side="right", padx=(5, 0))
         ctk.CTkButton(actions, text="Đánh dấu đã xuất bản", command=self._social_mark_published).pack(side="right", padx=(5, 0))
         self._social_render_preview()
-        self._footer(self._settings, self._settings); self._bubble()
+        self._footer(self._back_to_settings, self._settings); self._bubble()
+
+    def _clip_display_text(self):
+        path = self.controller.generated_clip_path
+        name = Path(path).name if path else "Chưa có clip"
+        size_label = ""
+        if path:
+            try:
+                size = Path(path).stat().st_size
+                size_label = f" · {size:,} byte" if size > 0 else " · tệp rỗng (0 byte)"
+            except OSError:
+                size_label = " · không truy cập được"
+        return f"Trạng thái: {self.controller.clip_status} · Tệp: {name}{size_label}" + (f"\n{path}" if path else "")
+
+    def _image_mode_changed(self, mode):
+        self.controller.set_image_mode(mode)
+        if hasattr(self, "static_image_label"):
+            self.static_image_label.configure(text=self.controller.static_image_path or "Ảnh nền mặc định sẽ được tạo nếu chưa chọn file.")
+        return mode
+
+    def _choose_static_image(self):
+        from tkinter import filedialog
+        selected = filedialog.askopenfilename(parent=self.root, title="Chọn ảnh tĩnh", filetypes=[("Tệp ảnh", "*.png *.jpg *.jpeg *.bmp *.webp"), ("Tất cả", "*.*")])
+        if not selected:
+            return False
+        try:
+            path = self.controller.choose_static_image(selected)
+            self.image_mode_var.set("Ảnh tĩnh")
+            self.static_image_label.configure(text=path)
+            return path
+        except Exception as exc:
+            self.static_image_label.configure(text=str(exc), text_color="#d34b52")
+            return False
+
+    def _build_clip(self):
+        self.controller.image_mode = self.image_mode_var.get() if hasattr(self, "image_mode_var") else self.controller.image_mode
+        self.controller.set_image_mode(self.controller.image_mode)
+        try:
+            path = self.controller.build_clip()
+            if hasattr(self, "clip_info_label"):
+                self.clip_info_label.configure(text=self._clip_display_text(), text_color="#36a269")
+            if hasattr(self, "social_status_label"):
+                self.social_status_label.configure(text="Clip đã dựng; hãy chạy lại kiểm tra trước khi Đăng.", text_color=self.colors["muted"])
+            return path
+        except Exception as exc:
+            self.controller.clip_status = "Thất bại"
+            if hasattr(self, "clip_info_label"):
+                self.clip_info_label.configure(text=self._clip_display_text() + "\n" + str(exc), text_color="#d34b52")
+            return False
+
+    def _open_clip(self):
+        try:
+            path = Path(self.controller.generated_clip_path).expanduser().resolve()
+            if not path.is_file() or path.stat().st_size <= 0:
+                raise ValueError("Clip chưa được dựng hoặc tệp clip rỗng.")
+            import os, webbrowser
+            if hasattr(os, "startfile"):
+                os.startfile(str(path))
+            else:
+                webbrowser.open(path.as_uri())
+            return True
+        except Exception as exc:
+            if hasattr(self, "clip_info_label"):
+                self.clip_info_label.configure(text=self._clip_display_text() + "\n" + str(exc), text_color="#d34b52")
+            return False
 
     def _social_capture(self):
         title = self.social_title_entry.get().strip()
         content = self.social_content_entry.get("1.0", "end").strip()
-        return self.controller.set_social_post(self.social_platform_var.get(), title, content)
+        scheduled_at = self.social_schedule_entry.get().strip()
+        return self.controller.set_social_post(self.social_platform_var.get(), title, content,
+            scheduled_at=scheduled_at, account_id=self.social_account_var.get())
+
+    def _social_account_changed(self, value):
+        self.controller.manage_social_account("select", account_id=value)
+        self._social_capture()
+
+    def _social_add_account(self):
+        import tkinter.simpledialog as simpledialog
+        name = simpledialog.askstring("Tài khoản MXH", "Tên tài khoản:", parent=self.root)
+        if not name: return False
+        platform = self.social_platform_var.get()
+        endpoint = simpledialog.askstring("Endpoint API (tuỳ chọn)", "URL endpoint (để trống nếu chưa dùng):", parent=self.root) or ""
+        secret_ref = simpledialog.askstring("Thông tin xác thực (tuỳ chọn)", "Chỉ nhập env:... / secretstore:...; không dán key thô:", parent=self.root) or ""
+        self.controller.manage_social_account("save", name=name, platform=platform, api_endpoint=endpoint, secret_ref=secret_ref)
+        state = self.controller.social_accounts_state
+        values = [item["id"] for item in state["accounts"]]
+        self.social_account_menu.configure(values=values)
+        self.social_account_var.set(self.controller.social_account_id)
+        return True
+
+    def _social_update_account(self):
+        import tkinter.simpledialog as simpledialog
+        account_id = self.social_account_var.get()
+        account = next((item for item in self.controller.social_accounts_state["accounts"] if item["id"] == account_id), None)
+        if not account: return False
+        name = simpledialog.askstring("Cập nhật tài khoản", "Tên tài khoản:", initialvalue=account["name"], parent=self.root)
+        if not name: return False
+        endpoint = simpledialog.askstring("Endpoint API", "URL endpoint (để trống giữ nguyên):", initialvalue=account.get("api_endpoint", ""), parent=self.root)
+        secret_ref = simpledialog.askstring("Cập nhật tham chiếu credential", "env:... hoặc secretstore:... (để trống giữ hiện tại):", parent=self.root) or ""
+        self.controller.manage_social_account("save", name=name, platform=account["platform"], account_id=account_id,
+            api_endpoint=endpoint or account.get("api_endpoint", ""), secret_ref=secret_ref)
+        return True
+
+    def _social_delete_account(self):
+        account_id = self.social_account_var.get()
+        if not account_id or account_id == "(Chưa có tài khoản)": return False
+        self.controller.manage_social_account("delete", account_id=account_id)
+        values = [item["id"] for item in self.controller.social_accounts_state["accounts"]] or ["(Chưa có tài khoản)"]
+        self.social_account_menu.configure(values=values)
+        self.social_account_var.set(self.controller.social_account_id or values[0])
+        return True
 
     def _social_render_preview(self):
         post = self._social_capture()
@@ -1218,17 +1545,25 @@ class VideDesktopApp:
         self.social_status_label.configure(text=post["status"])
         return post
 
-    def _social_mark_published(self):
-        if not self.social_confirm_var.get():
-            self.social_status_label.configure(text="Chưa xác nhận · chưa đánh dấu xuất bản")
-            return False
+    def _social_check(self):
         self._social_capture()
-        post = {**(self.controller.social_post or {}), "status": "Người dùng xác nhận đã xuất bản thủ công"}
-        self.controller.social_post = post
-        self.controller.social_status = post["status"]
+        result = self.controller.check_social_post()
+        message = "Kiểm tra đạt · có thể bấm Đăng" if result["ok"] else "Kiểm tra chưa đạt: " + " ".join(result["issues"])
+        self.social_status_label.configure(text=message, text_color="#36a269" if result["ok"] else "#d34b52")
+        return result
+
+    def _social_publish(self):
+        self._social_capture()
+        post = self.controller.social_action("publish")
+        check = post.get("check", {})
+        message = post["status"] if check.get("ok") else "Kiểm tra chưa đạt: " + " ".join(check.get("issues", []))
         self.social_preview.delete("1.0", "end"); self.social_preview.insert("1.0", post_preview(post))
-        self.social_status_label.configure(text=post["status"])
+        self.social_status_label.configure(text=message, text_color="#36a269" if check.get("ok") else "#d34b52")
         return post
+
+    def _social_mark_published(self):
+        # Backward-compatible local-only explicit manual confirmation hook.
+        return self._social_publish()
 
     def _bubble(self):
         self.assistant_bubble = ctk.CTkButton(self.page, text="✦ Agent hỗ trợ", width=150, height=38, corner_radius=20, command=self._toggle_chat)

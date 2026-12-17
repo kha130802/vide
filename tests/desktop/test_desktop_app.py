@@ -1136,10 +1136,10 @@ def test_social_post_ui_exposes_platform_editor_preview_and_explicit_actions():
     source = (Path(__file__).parents[2] / "src" / "frontend" / "app.py").read_text(encoding="utf-8")
     channel = source[source.index("def _channel(self):"):source.index("def _bubble(self):")]
     for token in ("Đăng lên MXH", "values=list(PLATFORMS)", "self.social_title_entry", "self.social_content_entry",
-                  "self.social_preview", "Xem trước / Chuẩn bị", "Lưu nháp cục bộ", "Đánh dấu đã xuất bản",
-                  "self.social_confirm_var", "self.controller.generated_script_text", "self.controller.voice_output_path"):
+                  "self.social_preview", "Xem trước / Chuẩn bị", "Lưu nháp cục bộ", "Kiểm tra trước khi đăng",
+                  'text="Đăng"', "self.social_confirm_var", "self.controller.generated_script_text", "self.controller.voice_output_path"):
         assert token in channel
-    assert '"Người dùng xác nhận đã xuất bản thủ công"' in channel
+    assert "def _social_check" in channel and "def _social_publish" in channel
     assert "upload" not in channel.lower()
 
 
@@ -1161,6 +1161,200 @@ def test_backend_playback_controls_repeat_without_reopening_same_file(monkeypatc
     assert len([cmd for cmd in commands if cmd.startswith("open ")]) == 1
     assert playback.stop_audio() == "stopped"
     assert playback.stop_audio() == "stopped"
+
+
+def test_story_api_selection_survives_navigation_restart_and_social_account_writes(tmp_path, monkeypatch):
+    from src.backend.social_post_service import save_social_account
+    api_path = tmp_path / "api.json"
+    accounts_path = tmp_path / "social_accounts.json"
+    posts_path = tmp_path / "post.json"
+    monkeypatch.setattr("src.frontend.app.get_writable_config_path", lambda: api_path)
+    from src.backend import api_config_service
+    monkeypatch.setattr(api_config_service, "_put_credential_in_os_store", lambda _secret, **_kw: "secretstore:opaque-test")
+    first = DesktopAppController(api_config_path=api_path, social_accounts_path=accounts_path, social_posts_path=posts_path)
+    first.select_official_llm("Gemini")
+    first.add_official_model("gemini-custom-safe")
+    first.save_official_api("mock-only-key")
+    first.set_official_model("gemini-custom-safe")
+    first.navigate("channel")
+    save_social_account("Studio", "TikTok", secret_ref="env:SOCIAL_TEST", path=accounts_path)
+    second = DesktopAppController(api_config_path=api_path, social_accounts_path=accounts_path, social_posts_path=posts_path)
+    assert second.official_llm == "Gemini"
+    assert second.official_model == "gemini-custom-safe"
+    assert "gemini-custom-safe" in second.official_catalog["Gemini"]["models"]
+    assert second.official_configured
+    assert second.social_accounts_state["accounts"][0]["name"] == "Studio"
+    raw = api_path.read_text(encoding="utf-8")
+    assert "mock-only-key" not in raw and "secretstore:opaque-test" in raw
+
+
+def test_social_accounts_crud_title_schedule_check_then_explicit_publish(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from src.backend.social_post_service import save_social_account, load_social_accounts, select_social_account, delete_social_account
+    from src.backend.image_clip_service import make_default_image, build_final_clip
+    accounts_file = tmp_path / "accounts.json"
+    posts_file = tmp_path / "post.json"
+    first = save_social_account("Kênh A", "TikTok", secret_ref="env:SOCIAL_A", api_endpoint="https://api.example/v1", path=accounts_file)
+    account_a = first["current"]
+    save_social_account("Kênh B", "YouTube", path=accounts_file)
+    assert len(load_social_accounts(accounts_file)["accounts"]) == 2
+    assert select_social_account(account_a, path=accounts_file)["current"] == account_a
+    loaded = load_social_accounts(accounts_file)
+    renamed = save_social_account("Kênh A sửa", "TikTok", account_id=account_a, path=accounts_file)
+    assert next(a for a in renamed["accounts"] if a["id"] == account_a)["name"] == "Kênh A sửa"
+    assert delete_social_account(loaded["accounts"][1]["id"], path=accounts_file)["accounts"]
+
+    voice = tmp_path / "valid.mp3"
+    voice.write_bytes(b"safe mock voice")
+    image = make_default_image(tmp_path / "background.bmp")
+    clip = tmp_path / "final.mp4"
+    clip.write_bytes(b"safe mock clip")
+    controller = DesktopAppController(social_accounts_path=accounts_file, social_posts_path=posts_file)
+    controller.generated_script_text = "Một truyện mẫu."
+    controller.voice_output_path = str(voice)
+    controller.static_image_path = str(image)
+    controller.generated_clip_path = str(clip)
+    controller.social_accounts_state = load_social_accounts(accounts_file)
+    controller.social_account_id = account_a
+    controller.social_schedule = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat(timespec="minutes")
+    from src.backend.social_post_service import suggested_title
+    title = suggested_title(controller.generated_script_text)
+    assert title == "Một truyện mẫu"
+    controller.set_social_post("TikTok", title, "Nội dung", scheduled_at=controller.social_schedule, account_id=account_a)
+    blocked = controller.social_action("publish")
+    assert "chưa hoàn tất" in blocked["status"]
+    assert not posts_file.exists()
+    checked = controller.check_social_post()
+    assert checked["ok"]
+    published = controller.social_action("publish")
+    assert "chưa tích hợp tải lên" in published["status"]
+    assert posts_file.exists()
+    assert "api.example" not in posts_file.read_text(encoding="utf-8")
+
+
+def test_social_preflight_rejects_empty_voice_missing_account_and_stale_check(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    controller = DesktopAppController(social_accounts_path=tmp_path / "accounts.json")
+    controller.generated_script_text = "Kịch bản hợp lệ"
+    empty_voice = tmp_path / "empty.mp3"
+    empty_voice.write_bytes(b"")
+    controller.voice_output_path = str(empty_voice)
+    controller.set_social_post("YouTube", "Tiêu đề", "Nội dung", scheduled_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(), account_id="missing")
+    result = controller.check_social_post()
+    assert not result["ok"]
+    assert any("0 byte" in issue for issue in result["issues"])
+    assert any("tài khoản" in issue for issue in result["issues"])
+
+
+def test_image_modes_persist_and_clip_build_uses_selected_image(tmp_path, monkeypatch):
+    from src.backend.image_clip_service import make_default_image
+    image = make_default_image(tmp_path / "static.bmp")
+    voice = tmp_path / "voice.mp3"
+    voice.write_bytes(b"mock voice")
+    config = tmp_path / "image-config.json"
+    controller = DesktopAppController(image_config_path=config)
+    assert controller.image_mode == "Ảnh tĩnh"
+    controller.choose_static_image(image)
+    controller.voice_output_path = str(voice)
+    calls = {}
+    def fake_clip(*, voice_path, image_path, output_path):
+        calls.update(voice=voice_path, image=image_path)
+        target = Path(output_path); target.write_bytes(b"mock clip"); return target
+    result = controller.build_clip(service=fake_clip, output_path=tmp_path / "final.mp4")
+    assert Path(result).stat().st_size > 0
+    assert calls["image"] == str(image)
+    controller.set_image_mode("Ảnh GenAI")
+    second = DesktopAppController(image_config_path=config)
+    assert second.image_mode == "Ảnh GenAI"
+    assert second.static_image_path == str(image)
+
+    generated = tmp_path / "generated.png"
+    generated.write_bytes(b"mock image")
+    monkeypatch.setattr("src.frontend.app.generate_image_from_story", lambda **kwargs: generated)
+    second.voice_output_path = str(voice)
+    second.generated_script_text = "Kịch bản thử"
+    monkeypatch.setattr(second, "_generation_config", lambda: ({"provider": {"base_url": "https://api.example/v1", "auth": {"secret_ref": "env:MOCK"}}, "model": "image-test"}, None))
+    second.set_image_mode("Ảnh GenAI")
+    second.build_clip(service=fake_clip, output_path=tmp_path / "genai.mp4")
+    assert calls["image"] == str(generated.resolve())
+    assert DesktopAppController(image_config_path=config).generated_image_path == str(generated)
+    assert "env:MOCK" not in config.read_text(encoding="utf-8")
+
+
+def test_clip_validation_requires_nonempty_image_voice_and_final_clip(tmp_path):
+    from src.backend.social_post_service import validate_post
+    from datetime import datetime, timedelta, timezone
+    account = {"id": "acct", "platform": "YouTube"}
+    post = {"title": "Title", "scheduled_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}
+    result = validate_post(post, script="Story", voice_path=str(tmp_path / "missing.mp3"), image_path=str(tmp_path / "missing.png"), clip_path="", account=account)
+    assert not result["ok"]
+    assert any("voice" in issue.lower() for issue in result["issues"])
+    assert any("ảnh" in issue.lower() for issue in result["issues"])
+    assert any("clip" in issue.lower() for issue in result["issues"])
+
+
+def test_channel_preview_panel_shows_nonempty_clip_path_and_open_refresh_controls(tmp_path):
+    from src.frontend.app import VideDesktopApp
+    clip = tmp_path / "final.mp4"
+    clip.write_bytes(b"mock-video")
+    controller = DesktopAppController()
+    controller.generated_clip_path = str(clip)
+    controller.clip_status = "Đã dựng clip"
+    app = VideDesktopApp.__new__(VideDesktopApp)
+    app.controller = controller
+    details = app._clip_display_text()
+    assert str(clip) in details and "byte" in details and "10" in details
+    source = (Path(__file__).parents[2] / "src/frontend/app.py").read_text(encoding="utf-8")
+    channel = source[source.index("def _channel(self):"):source.index("def _social_capture(self):")]
+    assert "Phần xem video để kiểm tra" in channel
+    assert 'text="Dựng / Làm mới clip"' in channel and 'text="Xem / Mở clip"' in channel
+    assert "self.clip_info_label" in channel and "_open_clip" in channel
+
+
+def test_channel_exposes_final_clip_controls_and_image_source_choice():
+    source = (Path(__file__).parents[2] / "src" / "frontend" / "app.py").read_text(encoding="utf-8")
+    channel = source[source.index("def _channel(self):"):source.index("def _social_capture(self):")]
+    assert 'values=list(IMAGE_MODES)' in channel
+    assert 'text="Dựng / Làm mới clip"' in channel
+    assert 'text="Xem / Mở clip"' in channel
+    assert 'self.clip_info_label' in channel and 'Trạng thái:' in source
+    assert 'self.controller.generated_clip_path' in channel
+
+
+def test_audio_setup_api_and_voice_preferences_persist_safely(tmp_path, monkeypatch):
+    from src.frontend.app import VideDesktopApp
+    from src.backend.api_config_service import save_api_provider
+
+    api_path = tmp_path / "api_config.json"
+    preferences = tmp_path / "audio_preferences.json"
+    controller = DesktopAppController(api_config_path=api_path, audio_preferences_path=preferences)
+    first = controller.save_official_api("env:WRITER_TEST", config_path=api_path)
+    assert first["ok"]
+    assert controller.save_aux_api("image", url="https://image.example/v1", model="image-safe", secret_ref="env:IMAGE_TEST", config_path=api_path)["ok"]
+    assert controller.save_aux_api("social", url="https://social.example/v1", model="social-safe", secret_ref="env:SOCIAL_TEST", config_path=api_path)["ok"]
+    # TTS writes to the same API file without replacing any previously saved provider.
+    tts = save_api_provider({"provider_id": "desktop_tts_custom", "display_name": "TTS", "vendor": "custom_tts",
+        "source_type": "third_party_gateway", "base_url": "https://tts.example/v1", "capability_groups": ["tts"],
+        "auth": {"secret_ref": "env:TTS_TEST"}, "models": [{"model_id": "tts-safe", "capability_group": "tts"}]}, config_path=api_path)
+    assert tts["ok"]
+    ids = {item["provider_id"] for item in json.loads(api_path.read_text(encoding="utf-8"))["providers"]}
+    assert {"official_anthropic", "desktop_image_genai", "desktop_social_api", "desktop_tts_custom"} <= ids
+
+    controller.save_audio_preferences(voice="Nam", language="en", mode="free")
+    reopened = DesktopAppController(api_config_path=api_path, audio_preferences_path=preferences)
+    assert (reopened.voice_gender, reopened.tts_language, reopened.tts_mode) == ("Nam", "en", "free")
+    assert reopened.official_configured
+    source = (Path(__file__).parents[2] / "src/frontend/app.py").read_text(encoding="utf-8")
+    settings = source[source.index("def _settings(self):"):source.index("def _render_model_picker(self, parent):")]
+    api_and_voice = source[source.index("def _render_aux_api_setup(self, parent):"):source.index("def _render_official_fields(self, parent):")]
+    for label in ("Viết kịch bản (LLM)", "Voice / TTS", "Setup API", "Lưu API hình ảnh", "Lưu API MXH", "Chọn voice"):
+        assert label in settings + api_and_voice
+    assert 'text="Xuất voice · Bước 2"' in settings
+    assert "self.tts_progress_bar.pack(fill=\"x\", side=\"bottom\"" in settings
+    saved_text = api_path.read_text(encoding="utf-8")
+    assert "env:WRITER_TEST" in saved_text and "env:IMAGE_TEST" in saved_text
+    assert "env:SOCIAL_TEST" in saved_text and "env:TTS_TEST" in saved_text
+    assert "Bearer " not in saved_text and '"api_key"' not in saved_text
 
 
 def test_tts_progress_bar_and_agent_controls_are_rendered_in_settings():

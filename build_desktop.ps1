@@ -63,6 +63,7 @@ $PyInstallerArgs += @(
     "--hidden-import", "src.backend.gtts_provider",
     "--hidden-import", "src.backend.audio_playback_service",
     "--hidden-import", "src.backend.social_post_service",
+    "--hidden-import", "src.backend.image_clip_service",
     "--hidden-import", "src.frontend"
 )
 $GttsCheck = & (Join-Path $RepoRoot ".venv\Scripts\python.exe") -c "import importlib.util; raise SystemExit(0 if importlib.util.find_spec('gtts') else 1)"

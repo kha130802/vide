@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -54,7 +55,7 @@ def load_social_accounts(path: str | Path | None = None) -> dict[str, Any]:
         return {"accounts": [], "current": ""}
 
 
-def save_social_account(name: str, platform: str, *, account_id: str = "", secret_ref: str = "",
+def save_social_account(name: str, platform: str, *, account_id: str = "", secret_ref: str = "", api_endpoint: str = "",
                         path: str | Path | None = None) -> dict[str, Any]:
     from src.backend.api_config_service import _SECRET_REF
     label, selected = str(name).strip(), str(platform).strip()
@@ -62,12 +63,22 @@ def save_social_account(name: str, platform: str, *, account_id: str = "", secre
         raise ValueError("Cần tên tài khoản và nền tảng MXH hợp lệ.")
     ref = str(secret_ref or "").strip()
     if ref and not _SECRET_REF.fullmatch(ref):
-        raise ValueError("Thông tin xác thực chỉ được lưu dưới dạng env:... hoặc secretstore:....")
+        from src.backend.api_config_service import _put_credential_in_os_store
+        safe_ref = _put_credential_in_os_store(ref)
+        if not safe_ref:
+            raise ValueError("Không thể lưu thông tin xác thực an toàn; dùng secret_ref hoặc kiểm tra kho bảo mật hệ điều hành.")
+        ref = safe_ref
     state = load_social_accounts(path)
     existing = next((a for a in state["accounts"] if a["id"] == account_id), None)
-    identity = str(account_id or (existing or {}).get("id") or f"{selected.lower()}-{len(state['accounts']) + 1}")
+    identity = str(account_id or (existing or {}).get("id") or f"{selected.lower()}-{uuid.uuid4().hex[:10]}")
+    endpoint = str(api_endpoint or (existing or {}).get("api_endpoint", "")).strip()
+    if endpoint:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(endpoint)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
+            raise ValueError("Endpoint tài khoản không hợp lệ.")
     record = {"id": identity, "name": label, "platform": selected, "account_ref": str((existing or {}).get("account_ref", "")),
-              "secret_ref": ref or str((existing or {}).get("secret_ref", ""))}
+              "secret_ref": ref or str((existing or {}).get("secret_ref", "")), "api_endpoint": endpoint}
     # If no new auth field is supplied during edit, preserve the current safe reference.
     if account_id:
         state["accounts"] = [record if a["id"] == identity else a for a in state["accounts"]]
@@ -109,7 +120,7 @@ def default_schedule(now: datetime | None = None) -> str:
     return value.replace(second=0, microsecond=0).isoformat(timespec="minutes")
 
 
-def validate_post(post: dict[str, Any], *, script: str = "", voice_path: str = "", account: dict[str, Any] | None = None,
+def validate_post(post: dict[str, Any], *, script: str = "", voice_path: str = "", clip_path: str = "", image_path: str = "", account: dict[str, Any] | None = None,
                   now: datetime | None = None) -> dict[str, Any]:
     from pathlib import Path
     issues = []
@@ -125,6 +136,21 @@ def validate_post(post: dict[str, Any], *, script: str = "", voice_path: str = "
             if not file.is_file() or file.stat().st_size <= 0: issues.append("Tệp voice không tồn tại hoặc có kích thước 0 byte.")
         except (OSError, ValueError):
             issues.append("Không thể kiểm tra tệp voice.")
+    if image_path:
+        try:
+            image = Path(image_path).expanduser()
+            if not image.is_file() or image.stat().st_size <= 0: issues.append("Tệp ảnh nguồn không tồn tại hoặc có kích thước 0 byte.")
+        except (OSError, ValueError):
+            issues.append("Không thể kiểm tra tệp ảnh nguồn.")
+    clip = str(clip_path or post.get("clip_path") or "").strip()
+    if not clip:
+        issues.append("Chưa dựng clip cuối cùng.")
+    else:
+        try:
+            file = Path(clip).expanduser()
+            if not file.is_file() or file.stat().st_size <= 0: issues.append("Clip cuối cùng không tồn tại hoặc có kích thước 0 byte.")
+        except (OSError, ValueError):
+            issues.append("Không thể kiểm tra tệp clip cuối cùng.")
     if not account or account.get("platform") not in PLATFORMS or not account.get("id"):
         issues.append("Chưa chọn tài khoản MXH đích hợp lệ.")
     if not str(post.get("title", "")).strip():
@@ -140,12 +166,12 @@ def validate_post(post: dict[str, Any], *, script: str = "", voice_path: str = "
     return {"ok": not issues, "issues": issues, "checked_at": (now or datetime.now().astimezone()).isoformat(timespec="seconds")}
 
 
-def build_post(platform: str, title: str, content: str, *, script: str = "", voice_path: str = "",
+def build_post(platform: str, title: str, content: str, *, script: str = "", voice_path: str = "", clip_path: str = "",
                account_id: str = "", scheduled_at: str = "") -> dict[str, str]:
     selected = str(platform).strip()
     if selected not in PLATFORMS: raise ValueError("Nền tảng MXH không được hỗ trợ.")
     return {"platform": selected, "title": str(title).strip(), "content": str(content).strip(),
-            "script": str(script).strip(), "voice_path": str(voice_path).strip(), "account_id": str(account_id),
+            "script": str(script).strip(), "voice_path": str(voice_path).strip(), "clip_path": str(clip_path).strip(), "account_id": str(account_id),
             "scheduled_at": str(scheduled_at or default_schedule()), "status": "Bản nháp"}
 
 
@@ -163,6 +189,6 @@ def save_draft(post: dict[str, Any], path: str | Path) -> Path:
 
 
 def transition_post(post: dict[str, Any], action: str) -> dict[str, Any]:
-    statuses = {"prepare": "Đã chuẩn bị · chờ kiểm tra", "draft": "Đã lưu nháp cục bộ"}
+    statuses = {"prepare": "Đã chuẩn bị · chờ người dùng kiểm tra", "draft": "Đã lưu nháp cục bộ"}
     if action not in statuses: raise ValueError("Thao tác MXH không hợp lệ.")
     return {**post, "status": statuses[action]}

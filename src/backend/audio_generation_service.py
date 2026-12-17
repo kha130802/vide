@@ -103,13 +103,15 @@ def _request_json(url: str, payload: dict[str, Any], token: str, *, headers: dic
                 time.sleep(0.15)
                 continue
             message = _http_error_message(code)
-            if code == 404:
+            if code in (401, 403, 404):
                 raw_model = str(diagnostic_model or "").strip()
                 model_label = re.sub(r"[^A-Za-z0-9._:-]", "", raw_model)[:80] or "unspecified"
                 if re.match(r"(?i)^(?:AIza|sk-|xox[baprs]-|eyJ)[A-Za-z0-9._:-]{8,}", model_label): model_label = "[redacted]"
                 target_label = _safe_target_label(safe_url)
                 target_label = re.sub(r"(?i)(?:AIza|sk-|xox[baprs]-|eyJ)[A-Za-z0-9._:-]{8,}", "[redacted]", target_label)
-                message += f" Chẩn đoán an toàn: model={model_label}; endpoint={target_label}. Kiểm tra model có được bật cho API/version này và base URL."
+                hint = "Kiểm tra quyền/key đã cấu hình an toàn, model và base URL/version."
+                if code == 404: hint = "Kiểm tra model có được bật cho API/version này và base URL."
+                message += f" Chẩn đoán an toàn: model={model_label}; endpoint={target_label}. {hint}"
             raise _SafeAPIError(message) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             if attempt == 0:
