@@ -1,0 +1,6 @@
+# Runtime dependencies for the Vide desktop application
+customtkinter==6.0.0
+gTTS==2.5.4
+
+# Optional: enables storing pasted provider credentials in the OS keychain.
+# keyring
