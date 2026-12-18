@@ -24,6 +24,9 @@ from src.backend.social_post_service import (PLATFORMS, build_post, post_preview
     load_social_accounts, save_social_account, select_social_account, delete_social_account,
     suggested_title, default_schedule, validate_post)
 from src.backend.image_clip_service import IMAGE_MODES, load_image_config, save_image_config, validate_image, make_default_image, generate_image_from_story, build_final_clip
+from src.ui.theme import (DEFAULT_THEME_MODE, PALETTES, LAYOUT, TYPOGRAPHY_SCALE, make_font,
+    get_font_spec, resolve_font_family, apply_appearance_mode, style_card, style_button,
+    style_entry, style_textbox, mask_secret_preview)
 
 TAB_TITLES = ("Chọn dạng", "Thiết lập & Nghe thử", "Channel")
 BASIC_GENRES = ("Phiêu lưu", "Kinh dị", "Tình cảm", "Hài hước", "Khoa học viễn tưởng", "Trinh thám")
