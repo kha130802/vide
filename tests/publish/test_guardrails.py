@@ -120,9 +120,13 @@ def test_immediate_publishes_and_updates_channel_only_after_all_checks():
 
 
 def test_no_publish_when_draft_review_blocked_disabled_or_chapters_incomplete():
-    for state in ("draft", "needs_review", "blocked"):
+    for state in ("needs_review", "blocked"):
         out = result(job={**JOB, "status": state}, approved=True)
         assert out["status"] != "published"
+    unapproved_draft = result(job={**JOB, "status": "draft"}, approved=False)
+    assert unapproved_draft["status"] == "draft"
+    approved_draft = result(job={**JOB, "status": "draft"}, approved=True)
+    assert approved_draft["status"] == "published"
     disabled = result(channel={**CHANNEL, "enabled": False})
     incomplete = evaluate_guardrails(JOB, [CHANNEL], [RULE], ASSET, now=NOW,
                                      chapters=[{"status": "completed", "word_count": 1500}])

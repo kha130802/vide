@@ -22,19 +22,38 @@ def account_key(name: str) -> str:
     return key or "default"
 
 
+def _backup_corrupt_file(target: Path) -> None:
+    if not target.is_file():
+        return
+    from datetime import datetime
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    backup = target.with_name(f"{target.name}.corrupt.{stamp}")
+    try:
+        target.replace(backup)
+    except OSError:
+        pass
+
+
 def load_accounts(*, path: Path | None = None) -> dict[str, Any]:
     target = _path(path)
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("accounts"), list):
-            names = [str(item) for item in data["accounts"] if str(item).strip()]
-            current = str(data.get("current", "Default"))
-            if current not in names:
-                names.insert(0, current)
-            return {"accounts": list(dict.fromkeys(names)), "current": current}
-    except (OSError, json.JSONDecodeError):
-        pass
-    return {"accounts": ["Default"], "current": "Default"}
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {"accounts": ["Default"], "current": "Default"}
+    except OSError:
+        return {"accounts": ["Default"], "current": "Default"}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("accounts"), list):
+            raise ValueError("accounts root must be an object with accounts list")
+        names = [str(item) for item in data["accounts"] if str(item).strip()]
+        current = str(data.get("current", "Default"))
+        if current not in names:
+            names.insert(0, current)
+        return {"accounts": list(dict.fromkeys(names)), "current": current}
+    except (json.JSONDecodeError, ValueError, TypeError):
+        _backup_corrupt_file(target)
+        return {"accounts": ["Default"], "current": "Default"}
 
 
 def rename_account(old_name: str, new_name: str, *, path: Path | None = None) -> dict[str, Any]:

@@ -208,6 +208,19 @@ def test_frontend_controller_and_headless_entrypoint() -> None:
     assert main(["--headless"]) == 0
 
 
+def test_sidebar_routes_have_distinct_views_and_titles() -> None:
+    from src.frontend.app import VideDesktopApp
+
+    expected_routes = {route for _label, route in VideDesktopApp.NAV}
+    assert set(VideDesktopApp.ROUTE_VIEWS) == expected_routes
+    titles = [title for title, _subtitle, _view in VideDesktopApp.ROUTE_VIEWS.values()]
+    view_names = [view for _title, _subtitle, view in VideDesktopApp.ROUTE_VIEWS.values()]
+    assert len(set(titles)) == len(expected_routes)
+    assert len(set(view_names)) == len(expected_routes)
+    for route, (_title, _subtitle, view_name) in VideDesktopApp.ROUTE_VIEWS.items():
+        assert callable(getattr(VideDesktopApp, view_name)), route
+
+
 def test_no_code_screen_navigation_and_genre_model_preview_state() -> None:
     controller = DesktopAppController()
     assert controller.screen == "dashboard"
@@ -311,16 +324,27 @@ def test_gemini_404_diagnostic_contains_safe_model_and_endpoint(monkeypatch):
 
 
 def test_custom_model_is_persisted_as_explicit_custom(tmp_path):
+    from src.api_config.schema import validate_config
+    from src.backend.api_config_service import load_provider_ui_meta, normalize_official_model_ids
+
     controller = DesktopAppController()
     controller.select_official_llm("Gemini")
     controller.add_official_model("gemini-user-enabled")
-    result = controller.save_official_api("env:GEMINI_API_KEY", config_path=tmp_path / "custom.json")
+    config_path = tmp_path / "custom.json"
+    result = controller.save_official_api("env:GEMINI_API_KEY", config_path=config_path)
     assert result["ok"]
-    entries = json.loads((tmp_path / "custom.json").read_text(encoding="utf-8"))["providers"][0]["models"]
-    custom = next(model for model in entries if model["model_id"] == "gemini-user-enabled")
-    assert custom["is_custom"] is True
-    from src.backend.api_config_service import normalize_official_model_ids
-    assert "gemini-user-enabled" in normalize_official_model_ids("google", entries)
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    validate_config(data)
+    entries = data["providers"][0]["models"]
+    assert all("is_custom" not in model for model in entries)
+    assert "selected_model_id" not in data["providers"][0]
+    ui_meta = load_provider_ui_meta(config_path)
+    assert "gemini-user-enabled" in ui_meta["custom_models"]["google"]
+    annotated = [
+        {**m, "is_custom": True} if m["model_id"] in ui_meta["custom_models"]["google"] else m
+        for m in entries
+    ]
+    assert "gemini-user-enabled" in normalize_official_model_ids("google", annotated)
     assert "gemini-2.5-flash" in normalize_official_model_ids("google", [{"model_id": "gemini-2.5-flash", "is_custom": True}])
 
 
@@ -475,7 +499,7 @@ def test_api_click_handlers_expand_panels_even_when_selection_matches_default():
     assert 'values=["All models", "Pro", "Fast"]' in official_ui
     assert all(token in source for token in ("def _llm_changed", "def _filter_changed", "def _add_official_model"))
     assert "pack_propagate(False)" not in source
-    assert 'text="Chạy thử"' in source
+    assert 'text="Chạy thử · Bước 1"' in source
     assert 'command=self._run_configuration_test' in source
     assert "Bước 1: Viết kịch bản (LLM)" in source
     assert "Bước 2: Tạo voice (TTS)" in source
@@ -658,9 +682,12 @@ def test_account_profiles_persist_between_controller_sessions(tmp_path, monkeypa
     from src.backend.account_service import load_accounts
     monkeypatch.setattr("src.frontend.app.get_writable_config_path", lambda: tmp_path / "missing-api.json")
     source = (Path(__file__).parents[2] / "src" / "frontend" / "app.py").read_text(encoding="utf-8")
-    heading = source[source.index("def _heading(self, title, subtitle):"):source.index("def _account_changed(self, value):")]
+    heading = source[source.index("def _heading(self, title, subtitle):"):source.index("def _toggle_theme(self):")]
     assert "self.account_menu" not in heading and 'text="Account"' not in heading
-    assert "☀ Sáng" in heading and "☾ Tối" in heading
+    assert "def _account_changed(" not in source
+    build_shell = source[source.index("def _build_shell(self):"):source.index('def _button(self, parent, text, command, variant="primary", **kwargs):')]
+    assert "self.theme_button" in build_shell
+    assert "Giao diện tối" in build_shell and "Giao diện sáng" in build_shell
     first = DesktopAppController()
     first.account_config_path = tmp_path / "accounts.json"
     first.select_account("Studio A")
@@ -1335,7 +1362,9 @@ def test_audio_setup_api_and_voice_preferences_persist_safely(tmp_path, monkeypa
     # TTS writes to the same API file without replacing any previously saved provider.
     tts = save_api_provider({"provider_id": "desktop_tts_custom", "display_name": "TTS", "vendor": "custom_tts",
         "source_type": "third_party_gateway", "base_url": "https://tts.example/v1", "capability_groups": ["tts"],
-        "auth": {"secret_ref": "env:TTS_TEST"}, "models": [{"model_id": "tts-safe", "capability_group": "tts"}]}, config_path=api_path)
+        "auth": {"secret_ref": "env:TTS_TEST", "auth_scheme": "bearer"},
+        "models": [{"model_id": "tts-safe", "capability_group": "tts", "roles": ["tts_preview", "tts_full"]}],
+        "priority": 1, "enabled": True}, config_path=api_path)
     assert tts["ok"]
     ids = {item["provider_id"] for item in json.loads(api_path.read_text(encoding="utf-8"))["providers"]}
     assert {"official_anthropic", "desktop_image_genai", "desktop_social_api", "desktop_tts_custom"} <= ids
@@ -1372,4 +1401,328 @@ def test_tts_progress_bar_and_agent_controls_are_rendered_in_settings():
     assert 'self.export_voice_button.configure(state="normal")' in source
     footer = source[source.index("def _footer(self, back, forward):"):source.index("def _continue(self):")]
     assert 'text="Tiếp tục →"' in footer
+
+
+def test_save_api_provider_rejects_non_dict_without_attribute_error(tmp_path: Path) -> None:
+    from src.backend.api_config_service import save_api_provider
+
+    cfg = tmp_path / "api_config.json"
+    for bad in (None, "invalid", 123, ["provider"], {"auth": "not-a-dict"}):
+        result = save_api_provider(bad, config_path=cfg)  # type: ignore[arg-type]
+        assert result["ok"] is False
+        assert "hợp lệ" in result["error"]
+    assert not cfg.exists()
+
+
+def test_guard_rejects_empty_chapters_for_tts_and_publish() -> None:
+    from src.agents.writer.guard import ChapterTooShortError, require_target_chapters_ready, target_chapters_ready
+    from src.publish.guardrails.engine import evaluate_guardrails
+
+    assert target_chapters_ready([]) is False
+    for action in ("tts_full", "video_gen", "publish"):
+        try:
+            require_target_chapters_ready([], action)
+        except ChapterTooShortError:
+            pass
+        else:
+            raise AssertionError(f"Empty chapters must be rejected for {action}")
+
+    job = {
+        "job_id": "j1",
+        "channel_id": "ch1",
+        "status": "pending_guardrails",
+        "publish_mode": "immediate",
+        "labels": ["ai_generated", "fiction"],
+        "safety_flags": [],
+    }
+    channels = [{
+        "channel_id": "ch1",
+        "platform": "tiktok",
+        "enabled": True,
+        "aspect_ratio_target": "9:16",
+        "posts_count_today": 0,
+        "max_posts_per_day": 3,
+        "min_interval_minutes": 10,
+        "last_published_at": None,
+    }]
+    rules = [{
+        "platform": "tiktok",
+        "allowed_aspect_ratios": ["9:16"],
+        "max_posts_per_day": 5,
+        "min_interval_minutes": 5,
+        "require_ai_label": True,
+        "require_fiction_label": True,
+        "block_on_sensitive": True,
+        "block_on_copyright_risk": True,
+    }]
+    evaluated = evaluate_guardrails(job, channels, rules, {"aspect_ratio": "9:16"}, chapters=[])
+    assert evaluated["status"] == "blocked"
+    assert evaluated["reason_code"] == "content_policy_block"
+
+
+def test_generate_image_from_story_rejects_invalid_url_and_path_traversal_model_id(monkeypatch, tmp_path: Path) -> None:
+    from src.backend import image_clip_service
+    from src.backend import api_config_service
+
+    monkeypatch.setattr(api_config_service, "resolve_secret_ref", lambda _ref: "unit-test-secret")
+    called = {"n": 0}
+    def fail_open(*_args, **_kwargs):
+        called["n"] += 1
+        raise AssertionError("urlopen must not be called for invalid URL or model id")
+    monkeypatch.setattr("urllib.request.urlopen", fail_open)
+
+    for bad_url in ("file:///etc/passwd", "javascript:alert(1)", "not-a-url", "https://user:pass@example.com/v1"):
+        try:
+            image_clip_service.generate_image_from_story(
+                provider={"vendor": "google", "base_url": bad_url, "auth": {"secret_ref": "env:MOCK"}},
+                model="gemini-image-test",
+                script="Story",
+                output_path=tmp_path / "out.png",
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"Bad URL must be rejected: {bad_url}")
+
+    for bad_model in ("../admin", "models/foo/bar", "bad\\model", "models/"):
+        try:
+            image_clip_service.generate_image_from_story(
+                provider={"vendor": "google", "base_url": "https://generativelanguage.googleapis.com/v1beta", "auth": {"secret_ref": "env:MOCK"}},
+                model=bad_model,
+                script="Story",
+                output_path=tmp_path / "out.png",
+            )
+        except RuntimeError as exc:
+            assert "không hợp lệ" in str(exc) or "Ảnh GenAI" in str(exc)
+        else:
+            raise AssertionError(f"Bad model id must be rejected: {bad_model}")
+
+    assert called["n"] == 0
+
+
+def test_desktop_saved_api_config_validates_against_core_schema(tmp_path: Path) -> None:
+    from src.api_config.schema import validate_config
+    from src.backend.api_config_service import save_api_provider
+    from src.backend.assistant_service import build_demo_api_config
+
+    # Demo config used by floating assistant must conform to core schema
+    validate_config(build_demo_api_config())
+
+    cfg = tmp_path / "api_config.json"
+    controller = DesktopAppController(api_config_path=cfg)
+    controller.select_official_llm("Gemini")
+    assert controller.save_official_api("env:GEMINI_TEST", config_path=cfg)["ok"] is True
+    assert controller.save_aux_api("image", url="https://image.example/v1", model="img-1", secret_ref="env:IMG_TEST", config_path=cfg)["ok"] is True
+    assert controller.save_aux_api("social", url="https://social.example/v1", model="soc-1", secret_ref="env:SOC_TEST", config_path=cfg)["ok"] is True
+    assert save_api_provider({
+        "provider_id": "desktop_tts_custom",
+        "display_name": "TTS",
+        "vendor": "custom_tts",
+        "source_type": "third_party_gateway",
+        "base_url": "https://tts.example/v1",
+        "capability_groups": ["tts"],
+        "auth": {"secret_ref": "env:TTS_TEST", "auth_scheme": "bearer"},
+        "models": [{"model_id": "tts-1", "capability_group": "tts", "roles": ["tts_preview", "tts_full"]}],
+        "priority": 1,
+        "enabled": True,
+    }, config_path=cfg)["ok"] is True
+
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    validate_config(data)
+    gemini = next(p for p in data["providers"] if p["vendor"] == "google")
+    assert gemini["auth"]["auth_scheme"] == "header_api_key"
+    assert "selected_model_id" not in gemini
+    assert all("is_custom" not in m for p in data["providers"] for m in p["models"])
+
+
+def test_default_tts_rejects_unresolved_secret_ref_and_bad_url(monkeypatch, tmp_path: Path) -> None:
+    from src.backend import audio_generation_service
+
+    monkeypatch.setattr(
+        audio_generation_service,
+        "resolve_secret_ref",
+        lambda ref: ref if ref == "env:TTS_UNRESOLVED" else "resolved-test-token",
+    )
+    llm = lambda *args, **kwargs: {"choices": [{"message": {"content": "Short story"}}]}
+
+    try:
+        audio_generation_service.generate_audio_preview(
+            {"provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:LLM_OK"}}, "model": "m1"},
+            {"voice": "Nữ"},
+            tts_config={"mode": "default", "provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:TTS_UNRESOLVED"}}},
+            llm_call=llm,
+            output_dir=tmp_path,
+        )
+    except RuntimeError as exc:
+        assert "TTS" in str(exc)
+    else:
+        raise AssertionError("Unresolved secret ref must be rejected for default TTS")
+
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "real-token")
+    try:
+        audio_generation_service.generate_audio_preview(
+            {"provider": {"vendor": "openai", "base_url": "file:///etc/passwd", "auth": {"secret_ref": "env:OK"}}, "model": "m1"},
+            {"voice": "Nữ"},
+            tts_config={"mode": "default", "provider": {"vendor": "openai", "base_url": "file:///etc/passwd", "auth": {"secret_ref": "env:OK"}}},
+            llm_call=llm,
+            output_dir=tmp_path,
+        )
+    except RuntimeError as exc:
+        assert "URL" in str(exc)
+    else:
+        raise AssertionError("Invalid URL must be rejected for default TTS")
+
+
+def test_orchestrator_default_conversation_path_uses_writable_data_dir_not_package_dir() -> None:
+    from src.agents.orchestrator import router
+    from src.backend.paths import get_writable_data_dir
+
+    path = router._default_conversation_path("conv-test-123")
+    package_dir = Path(router.__file__).resolve().parent
+    assert package_dir not in path.parents
+    assert path.parent == get_writable_data_dir() / "conversations"
+    assert path.name.startswith("chat-intent-") and path.suffix == ".json"
+
+
+def test_corrupted_social_accounts_and_image_config_do_not_silently_overwrite(tmp_path: Path) -> None:
+    from src.backend.account_service import load_accounts
+    from src.backend.image_clip_service import load_image_config
+    from src.backend.social_post_service import load_social_accounts
+
+    social_file = tmp_path / "social_accounts.json"
+    social_file.write_text("{corrupt-json", encoding="utf-8")
+    assert load_social_accounts(social_file) == {"accounts": [], "current": ""}
+    assert not social_file.exists()
+    assert any(p.name.startswith("social_accounts.json.corrupt.") for p in tmp_path.iterdir())
+
+    image_file = tmp_path / "image_clip_config.json"
+    image_file.write_text("{corrupt-json", encoding="utf-8")
+    assert load_image_config(image_file)["image_mode"] == "Ảnh tĩnh"
+    assert not image_file.exists()
+    assert any(p.name.startswith("image_clip_config.json.corrupt.") for p in tmp_path.iterdir())
+
+    accounts_file = tmp_path / "accounts.json"
+    accounts_file.write_text("{corrupt-json", encoding="utf-8")
+    assert load_accounts(path=accounts_file) == {"accounts": ["Default"], "current": "Default"}
+    assert not accounts_file.exists()
+    assert any(p.name.startswith("accounts.json.corrupt.") for p in tmp_path.iterdir())
+
+
+def test_resume_and_orchestrator_state_outputs_remain_schema_valid(tmp_path: Path) -> None:
+    from src.agents.orchestrator.router import Orchestrator
+    from src.backend.assistant_service import build_demo_api_config, build_demo_project_state
+    from src.checkpoint.resume import prepare_resume
+
+    state = build_demo_project_state()
+    state["status"] = "paused_checkpoint"
+    state["checkpoint"].update({
+        "last_completed_chapter": 1,
+        "total_chapters": 2,
+        "reason_code": "network_error",
+        "reason_message": "Mất kết nối; tiến độ đã được lưu.",
+        "resume_from": {"stage": "write_chapter", "chapter_index": 2},
+        "open_config_ui": True,
+        "failed_capability_group": "llm",
+    })
+    resumed = prepare_resume(state)
+    assert resumed["status"] == "generating"
+    assert "resume_from" not in resumed
+    assert "resume_from" in resumed["checkpoint"]
+
+    orch_state = build_demo_project_state()
+    handlers = {m: (lambda **_kw: None) for m in ("writer", "memory", "tts", "media", "publish", "api_config", "assistant")}
+    orch = Orchestrator.from_api_config(build_demo_api_config(), handlers)
+    orch.process(
+        conversation_id="conv-api-cfg",
+        project_id=orch_state["project_id"],
+        user_message="Đổi cấu hình API LLM",
+        inferred_intent={"intent_type": "change_api_config", "target_ids": {"capability_group": "llm"}, "confidence": 0.95},
+        project_state=orch_state,
+        conversation_path=tmp_path / "conv.json",
+    )
+    assert "open_config_ui" not in orch_state
+    assert "open_config_capability_group" not in orch_state
+    assert orch_state["checkpoint"]["open_config_ui"] is True
+    assert orch_state["checkpoint"]["failed_capability_group"] == "llm"
+
+
+def test_guardrails_draft_with_approved_true_transitions_as_documented() -> None:
+    from src.publish.guardrails.engine import evaluate_guardrails
+
+    base_job = {
+        "job_id": "j-draft",
+        "channel_id": "ch1",
+        "status": "draft",
+        "publish_mode": "immediate",
+        "labels": ["ai_generated", "fiction"],
+        "safety_flags": [],
+    }
+    channels = [{
+        "channel_id": "ch1",
+        "platform": "tiktok",
+        "enabled": True,
+        "aspect_ratio_target": "9:16",
+        "posts_count_today": 0,
+        "max_posts_per_day": 3,
+        "min_interval_minutes": 10,
+        "last_published_at": None,
+    }]
+    rules = [{
+        "platform": "tiktok",
+        "allowed_aspect_ratios": ["9:16"],
+        "max_posts_per_day": 5,
+        "min_interval_minutes": 5,
+        "require_ai_label": True,
+        "require_fiction_label": True,
+        "block_on_sensitive": True,
+        "block_on_copyright_risk": True,
+    }]
+    chapters = [{"chapter_index": 1, "status": "completed", "word_count": 1600}]
+    unapproved = evaluate_guardrails(base_job, channels, rules, {"aspect_ratio": "9:16"}, chapters=chapters, approved=False)
+    assert unapproved["status"] == "draft"
+    approved = evaluate_guardrails(base_job, channels, rules, {"aspect_ratio": "9:16"}, chapters=chapters, approved=True)
+    assert approved["status"] == "published"
+
+
+def test_audio_playback_concurrent_calls_are_thread_safe(monkeypatch, tmp_path: Path) -> None:
+    import threading
+    from src.backend import audio_playback_service as playback
+
+    audio = tmp_path / "thread_safe.mp3"
+    audio.write_bytes(b"mock-audio")
+    playback._MCI_OPEN = False
+    playback._MCI_PATH = ""
+    playback._MCI_MODE = "stopped"
+    monkeypatch.setattr(playback, "_mci_send", lambda _cmd: 0)
+    monkeypatch.setattr(playback, "_mci_query", lambda _cmd: "playing")
+
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            for _ in range(25):
+                playback.play_audio_file(audio)
+                playback.get_playback_state()
+                playback.pause_audio()
+                playback.resume_audio()
+                playback.stop_audio()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not errors
+    assert playback.get_playback_state() == "stopped"
+
+
+def test_theme_toggle_preserves_unsaved_inputs_and_ghost_button_variants() -> None:
+    source = (Path(__file__).parents[2] / "src" / "frontend" / "app.py").read_text(encoding="utf-8")
+    toggle = source[source.index("def _toggle_theme(self):"):source.index("def _dashboard(self):")]
+    assert "self.shell.destroy()" not in toggle
+    assert "self._apply_theme_to_page()" in toggle
+
+
 

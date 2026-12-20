@@ -18,7 +18,6 @@ def prepare_resume(project_state: dict[str, Any]) -> dict[str, Any]:
     # entries are retained too so downstream code can decide how to continue safely.
     resumed = deepcopy(project_state)
     resumed["status"] = "generating"
-    resumed["resume_from"] = deepcopy(checkpoint["resume_from"])
     return resumed
 
 

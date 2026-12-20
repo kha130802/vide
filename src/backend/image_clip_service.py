@@ -22,13 +22,35 @@ def _config_path(path=None) -> Path:
     return get_writable_data_dir() / "image_clip_config.json"
 
 
-def load_image_config(path=None) -> dict[str, Any]:
+def _backup_corrupt_file(target: Path) -> None:
+    if not target.is_file():
+        return
+    from datetime import datetime
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    backup = target.with_name(f"{target.name}.corrupt.{stamp}")
     try:
-        data = json.loads(_config_path(path).read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError
-    except (OSError, ValueError, TypeError):
+        target.replace(backup)
+    except OSError:
+        pass
+
+
+def load_image_config(path=None) -> dict[str, Any]:
+    target = _config_path(path)
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        data: dict[str, Any] = {}
+    except OSError:
         data = {}
+    else:
+        try:
+            loaded = json.loads(raw)
+            if not isinstance(loaded, dict):
+                raise ValueError("image_clip_config root must be an object")
+            data = loaded
+        except (json.JSONDecodeError, ValueError, TypeError):
+            _backup_corrupt_file(target)
+            data = {}
     mode = data.get("image_mode") if data.get("image_mode") in IMAGE_MODES else IMAGE_MODES[0]
     return {"image_mode": mode, "static_image_path": str(data.get("static_image_path", "") or ""),
             "generated_image_path": str(data.get("generated_image_path", "") or ""),
@@ -99,8 +121,10 @@ def make_default_image(output_path: str | Path) -> Path:
 def generate_image_from_story(*, provider: dict[str, Any], model: str, script: str, prompt: str = "", output_path: str | Path) -> Path:
     """Call an OpenAI-compatible image generation endpoint; never expose provider errors or credentials."""
     from src.backend.api_config_service import resolve_secret_ref
+    from src.backend.audio_generation_service import _gemini_model_name, _join_endpoint, _safe_api_url
     import urllib.parse
-    base = str(provider.get("base_url") or "").strip().rstrip("/")
+
+    base = _safe_api_url(str(provider.get("base_url") or ""))
     secret = resolve_secret_ref((provider.get("auth") or {}).get("secret_ref", ""))
     if not base or not model or not secret or str(secret).startswith(("env:", "secretstore:")):
         raise RuntimeError("Ảnh GenAI cần provider, model và thông tin xác thực đã lưu an toàn.")
@@ -109,15 +133,18 @@ def generate_image_from_story(*, provider: dict[str, Any], model: str, script: s
     image_prompt = "Create a cinematic, landscape 16:9 illustration for this story. " + description + " Story: " + story
     google_route = str(provider.get("vendor", "")).lower() == "google"
     if google_route:
-        model_id = str(model).strip()
-        while model_id.startswith("models/"):
-            model_id = model_id[len("models/"):]
-        url = base + ("" if "/v1beta" in base else "/v1beta") + "/models/" + model_id + ":generateContent"
+        model_id = _gemini_model_name(str(model))
+        if not model_id or "/" in model_id or ".." in model_id or "\\" in model_id:
+            raise RuntimeError("Model tạo ảnh Google không hợp lệ.")
+        encoded_model = urllib.parse.quote(model_id, safe=".-_:")
+        route_prefix = "/models/" if "/v1beta" in base else "/v1beta/models/"
+        url = _join_endpoint(base, f"{route_prefix}{encoded_model}:generateContent")
         payload_data = {"contents": [{"parts": [{"text": image_prompt}]}],
                         "generationConfig": {"responseModalities": ["IMAGE"]}}
         headers = {"x-goog-api-key": str(secret).strip(), "Content-Type": "application/json"}
     else:
-        url = base + ("" if base.endswith("/v1") else "/v1") + "/images/generations"
+        route = "/images/generations" if base.endswith("/v1") else "/v1/images/generations"
+        url = _join_endpoint(base, route)
         payload_data = {"model": model, "prompt": image_prompt, "size": "1024x1024", "response_format": "b64_json"}
         headers = {"Authorization": "Bearer " + str(secret).strip(), "Content-Type": "application/json"}
     payload = json.dumps(payload_data).encode("utf-8")
@@ -137,6 +164,17 @@ def generate_image_from_story(*, provider: dict[str, Any], model: str, script: s
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)
         return validate_image(target)
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        if code in (401, 403):
+            raise RuntimeError("Ảnh GenAI bị từ chối xác thực (401/403). Kiểm tra API key.") from None
+        if code == 404:
+            raise RuntimeError("Không tìm thấy model hoặc endpoint tạo ảnh (404).") from None
+        if code == 429:
+            raise RuntimeError("API tạo ảnh vượt hạn mức hoặc giới hạn tốc độ (429).") from None
+        raise RuntimeError(f"Lỗi HTTP khi sinh ảnh GenAI ({code}).") from None
+    except TimeoutError:
+        raise RuntimeError("Yêu cầu sinh ảnh GenAI hết thời gian chờ (timeout).") from None
     except Exception:
         raise RuntimeError("Không thể sinh ảnh GenAI; kiểm tra quyền model tạo ảnh, endpoint và kết nối. Thông tin xác thực đã được ẩn.") from None
 

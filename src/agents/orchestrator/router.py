@@ -199,9 +199,11 @@ def build_payload(
 
 
 def _default_conversation_path(conversation_id: str) -> Path:
-    """Use a stable, non-user-controlled filename inside this allowed package."""
+    """Store default conversation state under the app's writable data directory."""
+    from src.backend.paths import get_writable_data_dir
+
     digest = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()
-    return Path(__file__).resolve().parent / f".chat-intent-{digest}.json"
+    return get_writable_data_dir() / "conversations" / f"chat-intent-{digest}.json"
 
 
 def _mark_unavailable(payload: dict[str, Any], reason: str) -> None:
@@ -374,8 +376,10 @@ class Orchestrator:
             group = inferred_intent["target_ids"].get("capability_group")
             if group is not None and group not in {"llm", "image_video", "tts", "assistant_chat"}:
                 raise ValidationError("invalid capability_group")
-            project_state["open_config_ui"] = True
-            project_state["open_config_capability_group"] = group
+            checkpoint = project_state.setdefault("checkpoint", {})
+            checkpoint["open_config_ui"] = True
+            if group is not None:
+                checkpoint["failed_capability_group"] = group
 
         handler_kwargs = {"payload": payload, "project_state": handler_state,
                           "user_data": {"message": user_message}, "context": context}

@@ -7,12 +7,15 @@ from ..wordcount import MIN_CHAPTER_WORD_COUNT
 
 
 def target_chapters_ready(chapters: Iterable[dict[str, Any]]) -> bool:
+    items = list(chapters)
+    if not items:
+        return False
     return all(
         chapter.get("status") == "completed"
         and isinstance(chapter.get("word_count"), int)
         and not isinstance(chapter.get("word_count"), bool)
         and chapter["word_count"] >= MIN_CHAPTER_WORD_COUNT
-        for chapter in chapters
+        for chapter in items
     )
 
 

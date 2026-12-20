@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ from src.backend import (
     normalize_overview, resolve_resource, run_sample_scenario, validate_all_fixtures,
     validate_json_text, get_writable_data_dir,
 )
-from src.backend.api_config_service import official_llms, normalize_official_model_ids, save_api_provider, save_api_selection
+from src.backend.api_config_service import load_provider_ui_meta, official_llms, normalize_official_model_ids, save_api_provider, save_api_selection
 from src.backend.account_service import account_key, load_accounts, save_accounts
 from src.backend.audio_generation_service import generate_audio_preview
 from src.backend.creative_support_service import build_creative_guidance
@@ -135,9 +136,17 @@ class DesktopAppController:
         self.social_config_path = None
         try:
             import json
-            configured = json.loads((self.api_config_path or get_writable_config_path()).read_text(encoding="utf-8"))
+            config_file = self.api_config_path or get_writable_config_path()
+            configured = json.loads(config_file.read_text(encoding="utf-8"))
+            ui_meta = load_provider_ui_meta(config_file)
+            selected_models = ui_meta.get("selected_models", {})
+            custom_by_vendor = ui_meta.get("custom_models", {})
+            defaults = configured.get("group_defaults", {}) if isinstance(configured.get("group_defaults"), dict) else {}
+            llm_default = defaults.get("llm", {}) if isinstance(defaults.get("llm"), dict) else {}
             for provider in configured.get("providers", []):
                 pid = str(provider.get("provider_id", ""))
+                default_sel = llm_default.get("active_model_id") if llm_default.get("active_provider_id") == pid else None
+                persisted_sel = provider.get("selected_model_id") or selected_models.get(pid) or default_sel
                 if pid.startswith("gateway_") and (pid == "gateway_" + account_key(self.account_name) or pid == "third_party_gateway"):
                     self.gateway_configured = True
                     self.gateway_provider_id = pid
@@ -145,7 +154,7 @@ class DesktopAppController:
                     self.gateway_secret_ref = provider.get("auth", {}).get("secret_ref", "")
                     self.gateway_url = provider.get("base_url", "")
                     models = provider.get("models", [])
-                    self.gateway_model = str(provider.get("selected_model_id") or (models[0].get("model_id", "") if models else ""))
+                    self.gateway_model = str(persisted_sel or (models[0].get("model_id", "") if models else ""))
                 elif pid.startswith("official_"):
                     vendor = provider.get("vendor")
                     llm_name = next((name for name, meta in official_llms().items() if meta["vendor"] == vendor), None)
@@ -155,12 +164,17 @@ class DesktopAppController:
                         self.official_secret_ref = provider.get("auth", {}).get("secret_ref", "")
                         self.official_llm = llm_name
                         self.official_model = self.official_catalog[llm_name]["models"][0]
-                        models = provider.get("models", [])
-                        model_ids = normalize_official_model_ids(vendor, models)
+                        models = list(provider.get("models", []))
+                        custom_set = set(custom_by_vendor.get(vendor, []))
+                        annotated_models = [
+                            {**m, "is_custom": True} if isinstance(m, dict) and str(m.get("model_id") or "") in custom_set else m
+                            for m in models
+                        ]
+                        model_ids = normalize_official_model_ids(vendor, annotated_models)
                         if model_ids:
                             known = self.official_catalog[llm_name]["models"]
                             known.extend(model for model in model_ids if model not in known)
-                            self.official_model = str(provider.get("selected_model_id") or model_ids[0])
+                            self.official_model = str(persisted_sel or model_ids[0])
                             if self.official_model not in known: self.official_model = model_ids[0]
                 if pid == "desktop_tts_custom" and "tts" in provider.get("capability_groups", []):
                     self.tts_configured = True
@@ -222,7 +236,7 @@ class DesktopAppController:
         result = save_api_provider({"provider_id": provider_id, "display_name": label,
             "vendor": "custom_" + kind, "source_type": "third_party_gateway", "base_url": str(url).strip(),
             "capability_groups": [group], "auth": {"secret_ref": str(secret_ref).strip(), "auth_scheme": "bearer"},
-            "models": [{"model_id": str(model).strip(), "capability_group": group, "roles": ["image_generation" if kind == "image" else "publish"]}],
+            "models": [{"model_id": str(model).strip(), "capability_group": group, "roles": ["image_gen" if kind == "image" else "assistant"]}],
             "priority": 3, "enabled": True}, config_path=config_path or self.api_config_path)
         if not result.get("ok"):
             return {"ok": False, "error": result.get("error", "Không lưu được cấu hình API.")}
@@ -248,18 +262,26 @@ class DesktopAppController:
         self.gateway_secret_ref = ""
         self.gateway_url = self.gateway_model = ""
         try:
-            configured = json.loads((self.api_config_path or get_writable_config_path()).read_text(encoding="utf-8"))
+            config_file = self.api_config_path or get_writable_config_path()
+            configured = json.loads(config_file.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
             return
+        ui_meta = load_provider_ui_meta(config_file)
+        selected_models = ui_meta.get("selected_models", {})
+        custom_by_vendor = ui_meta.get("custom_models", {})
+        defaults = configured.get("group_defaults", {}) if isinstance(configured.get("group_defaults"), dict) else {}
+        llm_default = defaults.get("llm", {}) if isinstance(defaults.get("llm"), dict) else {}
         for provider in configured.get("providers", []):
             pid = str(provider.get("provider_id", ""))
+            default_sel = llm_default.get("active_model_id") if llm_default.get("active_provider_id") == pid else None
+            persisted_sel = provider.get("selected_model_id") or selected_models.get(pid) or default_sel
             if pid == self.gateway_provider_id or (self.account_name == "Default" and pid == "third_party_gateway"):
                 self.gateway_configured = True
                 self.gateway_provider_id = pid
                 self.gateway_secret_ref = provider.get("auth", {}).get("secret_ref", "")
                 self.gateway_url = provider.get("base_url", "")
                 models = provider.get("models", [])
-                self.gateway_model = str(provider.get("selected_model_id") or (models[0].get("model_id", "") if models else ""))
+                self.gateway_model = str(persisted_sel or (models[0].get("model_id", "") if models else ""))
             elif pid.startswith("official_"):
                 vendor = provider.get("vendor")
                 llm_name = next((name for name, meta in official_llms().items() if meta["vendor"] == vendor), None)
@@ -269,12 +291,17 @@ class DesktopAppController:
                     self.official_secret_ref = provider.get("auth", {}).get("secret_ref", "")
                     self.official_llm = llm_name
                     self.official_model = self.official_catalog[llm_name]["models"][0]
-                    models = provider.get("models", [])
-                    model_ids = normalize_official_model_ids(vendor, models)
+                    models = list(provider.get("models", []))
+                    custom_set = set(custom_by_vendor.get(vendor, []))
+                    annotated_models = [
+                        {**m, "is_custom": True} if isinstance(m, dict) and str(m.get("model_id") or "") in custom_set else m
+                        for m in models
+                    ]
+                    model_ids = normalize_official_model_ids(vendor, annotated_models)
                     if model_ids:
                         known = self.official_catalog[llm_name]["models"]
                         known.extend(model for model in model_ids if model not in known)
-                        self.official_model = str(provider.get("selected_model_id") or model_ids[0])
+                        self.official_model = str(persisted_sel or model_ids[0])
                         if self.official_model not in known: self.official_model = model_ids[0]
 
     def save_gateway_account(self, name, *, path=None):
@@ -709,7 +736,7 @@ class DesktopAppController:
         result = save_api_provider({
             "provider_id": provider_id, "display_name": f"{self.official_llm} chính hãng",
             "vendor": meta["vendor"], "source_type": "official", "base_url": meta["base_url"],
-            "capability_groups": ["llm"], "auth": {"secret_ref": credential, "auth_scheme": "api_key_header" if meta["vendor"] == "google" else "bearer"},
+            "capability_groups": ["llm"], "auth": {"secret_ref": credential, "auth_scheme": "header_api_key" if meta["vendor"] == "google" else "bearer"},
             "models": [{"model_id": model, "capability_group": "llm", "roles": ["writer", "memory_summary", "orchestrator"],
                         **({"is_custom": True} if model not in meta["models"] else {})}
                        for model in self.official_catalog[self.official_llm]["models"]],
@@ -797,71 +824,491 @@ class HeadlessDesktopShell:
 
 
 class VideDesktopApp:
+    """Desktop workspace shell; controller and business callbacks remain framework-neutral."""
+    NAV = (("Chọn dạng", "dashboard"), ("Story / Pipeline", "settings"), ("API & Accounts", "api"),
+           ("TTS & Audio", "audio"), ("Gateway / Automation", "gateway"), ("Logs", "logs"))
+    ROUTE_VIEWS = {
+        "dashboard": ("Bạn muốn tạo nội dung gì?", "Chọn dạng nội dung để bắt đầu — có thể thêm các dạng mới sau này.", "_view_dashboard"),
+        "settings": ("Story / Pipeline", "Thiết lập ý tưởng, chạy pipeline và theo dõi tiến độ.", "_view_story_pipeline"),
+        "api": ("API & Accounts", "Quản lý provider và account; bí mật không được hiển thị.", "_view_api_accounts"),
+        "audio": ("TTS & Audio", "Cấu hình giọng đọc, nghe thử và xuất voice.", "_view_tts_audio"),
+        "gateway": ("Gateway / Automation", "Cấu hình gateway và các thao tác xuất bản có xác nhận.", "_view_gateway_automation"),
+        "logs": ("Logs", "Thông báo thân thiện; traceback thô được ẩn mặc định.", "_view_logs"),
+    }
+
     def __init__(self, controller=None):
         if ctk is None: raise RuntimeError("customtkinter is not installed in this environment")
         self.controller = controller or DesktopAppController()
-        ctk.set_appearance_mode("Dark" if self.controller.dark_mode else "Light")
+        self.theme_mode = DEFAULT_THEME_MODE
+        self.controller.dark_mode = self.theme_mode == "dark"
+        apply_appearance_mode(self.theme_mode)
         ctk.set_default_color_theme("blue")
         self.root = ctk.CTk()
-        self.root.title("Vide — Tạo Audio truyện")
-        self.root.geometry("1120x790")
-        self.root.minsize(900, 680)
-        self.page = ctk.CTkFrame(self.root, fg_color="transparent")
-        self.page.pack(fill="both", expand=True, padx=34, pady=24)
-        self.assistant_panel = None
-        self._render_screen()
+        self.root.title("Vide Desktop · Story workspace")
+        self.root.geometry("1280x860")
+        self.root.minsize(980, 680)
+        self.root.tk.call("tk", "scaling", max(1.0, self.root.winfo_fpixels("1i") / 72.0))
+        self.collapsed = False
+        self._log_records = getattr(self, "_log_records", [])
+        self.ui_font_spec = get_font_spec("body", family=resolve_font_family())
+        self.ui_type_scale = TYPOGRAPHY_SCALE
+        self._build_shell()
+        self._navigate("dashboard")
 
     @property
-    def dark(self): return self.controller.dark_mode
+    def dark(self): return self.theme_mode == "dark"
     @property
     def colors(self):
-        return {"page": "#151923" if self.dark else "#f7f9fc", "card": "#202633" if self.dark else "#ffffff",
-                "text": "#f1f4fa" if self.dark else "#18243a", "muted": "#a6b0c2" if self.dark else "#68758b",
-                "soft": "#293447" if self.dark else "#f1f5fb", "border": "#394458" if self.dark else "#dfe6f0"}
+        p = PALETTES[getattr(self, "theme_mode", DEFAULT_THEME_MODE)]
+        return {"page": p.bg_app, "card": p.bg_surface, "text": p.text_primary,
+                "muted": p.text_muted, "soft": p.bg_surface_elevated, "border": p.border}
+
+    def _build_shell(self):
+        p, gap = PALETTES[self.theme_mode], LAYOUT.gap
+        self.root.configure(fg_color=p.bg_app)
+        self.shell = ctk.CTkFrame(self.root, fg_color=p.bg_app, corner_radius=0)
+        self.shell.pack(fill="both", expand=True)
+        self.sidebar = ctk.CTkFrame(self.shell, width=240, fg_color=p.bg_sidebar, corner_radius=0, border_width=0)
+        self.sidebar.pack(side="left", fill="y")
+        self.brand = ctk.CTkLabel(self.sidebar, text="VIDE  /  STUDIO", font=make_font("heading"), text_color=p.text_primary)
+        self.brand.pack(anchor="w", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_lg, 2))
+        self.brand_sub = ctk.CTkLabel(self.sidebar, text="Story & Audio Workspace", font=make_font("small"), text_color=p.text_muted)
+        self.brand_sub.pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+        self.collapse_button = self._button(self.sidebar, "‹  Thu gọn", self._toggle_sidebar, "ghost", anchor="w")
+        self.collapse_button.pack(fill="x", padx=LAYOUT.pad_sm, pady=(0, gap))
+        self._nav_icons = {"dashboard": "◈", "settings": "◫", "api": "⚿", "audio": "♪", "gateway": "⇄", "logs": "☰"}
+        self.nav_buttons = {}
+        for label, route in self.NAV:
+            icon = self._nav_icons.get(route, "•")
+            button = self._button(self.sidebar, f"{icon}   {label}", lambda r=route: self._navigate(r), "ghost", anchor="w", height=38)
+            button.pack(fill="x", padx=LAYOUT.pad_sm, pady=3)
+            self.nav_buttons[route] = (label, button)
+        self.theme_button = self._button(self.sidebar, "☾  Giao diện tối" if self.dark else "☼  Giao diện sáng", self._toggle_theme, "secondary")
+        self.theme_button.pack(side="bottom", fill="x", padx=LAYOUT.pad_sm, pady=LAYOUT.pad_md)
+        self.right = ctk.CTkFrame(self.shell, fg_color=p.bg_app, corner_radius=0)
+        self.right.pack(side="left", fill="both", expand=True)
+        self.header = ctk.CTkFrame(self.right, fg_color=p.bg_app, corner_radius=0)
+        self.header.pack(fill="x", padx=LAYOUT.pad_lg, pady=(LAYOUT.pad_md, LAYOUT.pad_xs))
+        self.heading_label = ctk.CTkLabel(self.header, text="", font=make_font("title"), text_color=p.text_primary)
+        self.heading_label.pack(anchor="w")
+        self.subtitle_label = ctk.CTkLabel(self.header, text="", font=make_font("body"), text_color=p.text_muted)
+        self.subtitle_label.pack(anchor="w", pady=(2, 0))
+        self.page_host = ctk.CTkFrame(self.right, fg_color="transparent", corner_radius=0)
+        self.page_host.pack(fill="both", expand=True, padx=LAYOUT.pad_lg, pady=LAYOUT.pad_sm)
+        self.route_pages = {}
+        self.page = None
+        self.bottom = ctk.CTkFrame(self.right, fg_color=p.bg_sidebar, corner_radius=0)
+        self.bottom.pack(fill="x", side="bottom")
+        tools = ctk.CTkFrame(self.bottom, fg_color="transparent")
+        tools.pack(fill="x", padx=LAYOUT.pad_sm, pady=(LAYOUT.pad_xs, LAYOUT.pad_xs))
+        self.status_label = ctk.CTkLabel(tools, text="Sẵn sàng · nhật ký cục bộ", font=make_font("small"), text_color=p.text_muted)
+        self.status_label.pack(side="left", padx=(LAYOUT.pad_xs, LAYOUT.pad_md))
+        self._logs_expanded = False
+        self.log_toggle_button = self._button(tools, "▴ Hiện log", self._toggle_log_drawer, "ghost", width=96, height=26)
+        self.log_toggle_button.pack(side="right", padx=(LAYOUT.pad_xs, 0))
+        self._button(tools, "Xóa log", self._clear_logs, "ghost", width=72, height=26).pack(side="right", padx=2)
+        self._button(tools, "Sao chép", self._copy_logs, "ghost", width=80, height=26).pack(side="right", padx=2)
+        self.log_level = ctk.CTkOptionMenu(tools, values=["Tất cả", "Thông tin", "Cảnh báo", "Lỗi"], command=self._filter_logs, width=106, height=26)
+        self.log_level.pack(side="right", padx=(0, LAYOUT.pad_xs))
+        self.log_box = ctk.CTkTextbox(self.bottom, height=78, wrap="word")
+        style_textbox(self.log_box, mono=True, mode=self.theme_mode)
+        self._log("INFO", "Workspace khởi tạo thành công.")
+
+    def _toggle_log_drawer(self):
+        self._logs_expanded = not getattr(self, "_logs_expanded", False)
+        if self._logs_expanded:
+            self.log_box.pack(fill="x", padx=LAYOUT.pad_sm, pady=(0, LAYOUT.pad_sm))
+            self.log_toggle_button.configure(text="▾ Ẩn log")
+        else:
+            self.log_box.pack_forget()
+            self.log_toggle_button.configure(text="▴ Hiện log")
+
+    def _card(self, parent, *, elevated=False, corner_radius=16):
+        p = PALETTES[self.theme_mode]
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=p.bg_surface_elevated if elevated else p.bg_surface,
+            border_color=p.border if elevated else p.border_subtle,
+            border_width=LAYOUT.border_width,
+            corner_radius=corner_radius,
+        )
+        card._vide_card = True
+        card._vide_elevated = elevated
+        return card
+
+    def _status_badge(self, parent, text, tone="muted"):
+        p = PALETTES[self.theme_mode]
+        color_map = {"success": p.success, "warning": p.warning, "error": p.error, "info": p.info, "muted": p.text_muted}
+        badge = ctk.CTkLabel(
+            parent,
+            text=text,
+            font=make_font("small", weight="bold"),
+            text_color=color_map.get(tone, p.text_muted),
+            fg_color=p.bg_surface_elevated,
+            corner_radius=8,
+            padx=8,
+            pady=2,
+        )
+        return badge
+
+    def _button(self, parent, text, command, variant="primary", **kwargs):
+        button = ctk.CTkButton(parent, text=text, command=command, font=make_font("body"), **kwargs)
+        button._vide_variant = variant
+        style_button(button, variant, mode=self.theme_mode)
+        return button
+
+    def _toggle_sidebar(self):
+        self.collapsed = not self.collapsed
+        self.sidebar.configure(width=68 if self.collapsed else 240)
+        self.brand.configure(text="V" if self.collapsed else "VIDE  /  STUDIO")
+        if hasattr(self, "brand_sub"):
+            if self.collapsed:
+                self.brand_sub.pack_forget()
+            else:
+                self.brand_sub.pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md), after=self.brand)
+        for route, (label, button) in self.nav_buttons.items():
+            icon = getattr(self, "_nav_icons", {}).get(route, "•")
+            button.configure(text=icon if self.collapsed else f"{icon}   {label}", anchor="center" if self.collapsed else "w")
+        self.collapse_button.configure(text="›" if self.collapsed else "‹  Thu gọn", anchor="center" if self.collapsed else "w")
+
+    def _navigate(self, route):
+        if route not in self.ROUTE_VIEWS:
+            raise ValueError(f"Unknown UI route: {route}")
+        self._active_route = route
+        title, subtitle, view_method = self.ROUTE_VIEWS[route]
+        self._heading(title, subtitle)
+        self._set_active_nav(route)
+        page = self.route_pages.get(route)
+        if page is None or not page.winfo_exists():
+            page = ctk.CTkFrame(self.page_host, fg_color="transparent", corner_radius=0)
+            self.route_pages[route] = page
+            view = getattr(self, view_method)
+            view(page)
+        elif route in {"api", "audio", "gateway"}:
+            for child in page.winfo_children():
+                child.destroy()
+            view = getattr(self, view_method)
+            view(page)
+        for key, other_page in self.route_pages.items():
+            if key == route:
+                other_page.pack(fill="both", expand=True)
+                other_page.tkraise()
+            else:
+                other_page.pack_forget()
+        self.page = page
+        self._heading(title, subtitle)
+        self._apply_theme_to_page()
+
+    def _set_active_nav(self, route):
+        for key, (_label, button) in self.nav_buttons.items():
+            variant = "primary" if key == route else "ghost"
+            style_button(button, variant, mode=self.theme_mode)
+            button.configure(state="normal")
+
+    def _route_card(self, parent, title, description, action_text=None, command=None):
+        card = ctk.CTkFrame(parent, fg_color=self.colors["card"], corner_radius=16)
+        style_card(card, mode=self.theme_mode)
+        card.pack(fill="x", anchor="n", pady=(0, LAYOUT.pad_md))
+        ctk.CTkLabel(card, text=title, font=make_font("heading"), text_color=self.colors["text"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, LAYOUT.pad_xs))
+        ctk.CTkLabel(card, text=description, font=make_font("body"), text_color=self.colors["muted"], wraplength=850, justify="left").pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+        if action_text and command:
+            self._button(card, action_text, command, "secondary").pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+        return card
+
+    def _view_dashboard(self, page):
+        self.page = page
+        self.controller.navigate("dashboard")
+        grid = ctk.CTkFrame(page, fg_color="transparent")
+        grid.pack(fill="x", anchor="n", pady=(LAYOUT.pad_sm, LAYOUT.pad_md))
+
+        # Card 1: Audio (active)
+        audio_card = self._card(grid, elevated=True, corner_radius=18)
+        audio_card.pack(side="left", fill="both", expand=True, padx=(0, LAYOUT.gap))
+        head1 = ctk.CTkFrame(audio_card, fg_color="transparent")
+        head1.pack(fill="x", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, LAYOUT.pad_xs))
+        ctk.CTkLabel(head1, text="♫   Audio", font=make_font("title"), text_color=self.colors["text"]).pack(side="left")
+        self._status_badge(head1, "Sẵn sàng", "success").pack(side="right")
+        ctk.CTkLabel(
+            audio_card,
+            text="Tạo truyện audio hoàn chỉnh với kịch bản AI, giọng đọc TTS và ảnh tĩnh hoặc ảnh GenAI.",
+            font=make_font("body"),
+            text_color=self.colors["muted"],
+            wraplength=280,
+            justify="left",
+        ).pack(anchor="w", padx=LAYOUT.pad_md, pady=(4, LAYOUT.pad_md))
+        self._button(audio_card, "Bắt đầu tạo Audio →", lambda: self._navigate("settings"), "primary", height=40).pack(
+            fill="x", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md)
+        )
+
+        # Card 2: Video AI (upcoming)
+        video_card = self._card(grid, corner_radius=18)
+        video_card.pack(side="left", fill="both", expand=True, padx=(0, LAYOUT.gap))
+        head2 = ctk.CTkFrame(video_card, fg_color="transparent")
+        head2.pack(fill="x", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, LAYOUT.pad_xs))
+        ctk.CTkLabel(head2, text="▶   Video AI", font=make_font("title"), text_color=self.colors["text"]).pack(side="left")
+        self._status_badge(head2, "Sắp có", "muted").pack(side="right")
+        ctk.CTkLabel(
+            video_card,
+            text="Dựng video minh họa đồng bộ theo từng cảnh truyện với giọng đọc và phụ đề tự động.",
+            font=make_font("body"),
+            text_color=self.colors["muted"],
+            wraplength=280,
+            justify="left",
+        ).pack(anchor="w", padx=LAYOUT.pad_md, pady=(4, LAYOUT.pad_md))
+        self._button(video_card, "Chưa khả dụng", lambda: None, "ghost", state="disabled", height=40).pack(
+            fill="x", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md)
+        )
+
+        # Card 3: Slide / Comic (upcoming)
+        slide_card = self._card(grid, corner_radius=18)
+        slide_card.pack(side="left", fill="both", expand=True)
+        head3 = ctk.CTkFrame(slide_card, fg_color="transparent")
+        head3.pack(fill="x", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, LAYOUT.pad_xs))
+        ctk.CTkLabel(head3, text="◫   Slide ảnh", font=make_font("title"), text_color=self.colors["text"]).pack(side="left")
+        self._status_badge(head3, "Sắp có", "muted").pack(side="right")
+        ctk.CTkLabel(
+            slide_card,
+            text="Xuất bộ ảnh kể chuyện kèm phụ đề ngắn để đăng nhanh lên TikTok, YouTube Shorts.",
+            font=make_font("body"),
+            text_color=self.colors["muted"],
+            wraplength=280,
+            justify="left",
+        ).pack(anchor="w", padx=LAYOUT.pad_md, pady=(4, LAYOUT.pad_md))
+        self._button(slide_card, "Chưa khả dụng", lambda: None, "ghost", state="disabled", height=40).pack(
+            fill="x", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md)
+        )
+
+        # Quick shortcuts row
+        shortcuts = self._card(page, corner_radius=14)
+        shortcuts.pack(fill="x", pady=(LAYOUT.pad_xs, 0))
+        srow = ctk.CTkFrame(shortcuts, fg_color="transparent")
+        srow.pack(fill="x", padx=LAYOUT.pad_md, pady=LAYOUT.pad_sm)
+        ctk.CTkLabel(srow, text="Lối tắt nhanh:", font=make_font("small", weight="bold"), text_color=self.colors["muted"]).pack(side="left", padx=(0, LAYOUT.pad_sm))
+        self._button(srow, "⚿ API & Accounts", lambda: self._navigate("api"), "ghost", height=30).pack(side="left", padx=2)
+        self._button(srow, "♪ TTS & Audio", lambda: self._navigate("audio"), "ghost", height=30).pack(side="left", padx=2)
+        self._button(srow, "⇄ Đăng lên MXH", self._channel, "ghost", height=30).pack(side="left", padx=2)
+        self._bubble()
+
+    def _view_story_pipeline(self, page):
+        self.page = page
+        self._settings()
+
+    def _view_api_accounts(self, page):
+        scroll = ctk.CTkScrollableFrame(page, fg_color="transparent")
+        scroll.pack(fill="both", expand=True)
+        acct = self._card(scroll)
+        acct.pack(fill="x", pady=(0, LAYOUT.gap))
+        row = ctk.CTkFrame(acct, fg_color="transparent")
+        row.pack(fill="x", padx=LAYOUT.pad_md, pady=LAYOUT.pad_md)
+        ctk.CTkLabel(row, text=f"Account đang dùng: {self.controller.account_name}", font=make_font("heading"), text_color=self.colors["text"]).pack(side="left")
+        self._status_badge(row, f"{len(self.controller.account_names)} profile", "info").pack(side="right")
+        ctk.CTkLabel(acct, text="Tất cả API key đều được ẩn và lưu dưới dạng tham chiếu an toàn (env: / secretstore:).", font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+
+        items = [
+            ("LLM chính hãng", f"{self.controller.official_llm} · {self.controller.official_model}", self.controller.official_configured, "official"),
+            ("Gateway bên thứ ba", self.controller.gateway_url or "Chưa đặt URL", self.controller.gateway_configured, "gateway"),
+            ("TTS riêng (/audio/speech)", self.controller.tts_url or f"Chế độ hiện tại: {self.controller.tts_mode}", self.controller.tts_configured, None),
+        ]
+        for title, detail, ready, section in items:
+            card = self._card(scroll)
+            card.pack(fill="x", pady=(0, LAYOUT.gap))
+            head = ctk.CTkFrame(card, fg_color="transparent")
+            head.pack(fill="x", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, 4))
+            ctk.CTkLabel(head, text=title, font=make_font("subheading"), text_color=self.colors["text"]).pack(side="left")
+            self._status_badge(head, "Đã cấu hình" if ready else "Chưa cấu hình", "success" if ready else "warning").pack(side="right")
+            ctk.CTkLabel(card, text=detail, font=make_font("body"), text_color=self.colors["muted"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_sm))
+            def _open(sec=section):
+                if sec:
+                    self.controller.select_api_section(sec)
+                self._navigate("settings")
+            self._button(card, "Chỉnh sửa cấu hình →", _open, "secondary").pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+
+    def _view_tts_audio(self, page):
+        scroll = ctk.CTkScrollableFrame(page, fg_color="transparent")
+        scroll.pack(fill="both", expand=True)
+        summary = self._card(scroll)
+        summary.pack(fill="x", pady=(0, LAYOUT.gap))
+        head = ctk.CTkFrame(summary, fg_color="transparent")
+        head.pack(fill="x", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, 4))
+        ctk.CTkLabel(head, text="Trạng thái giọng đọc & TTS", font=make_font("heading"), text_color=self.colors["text"]).pack(side="left")
+        tone = "success" if self.controller.tts_step_status == "Hoàn tất" else "error" if self.controller.tts_step_status == "Thất bại" else "info"
+        self._status_badge(head, self.controller.tts_step_status, tone).pack(side="right")
+        ctk.CTkLabel(summary, text=f"Engine: {self.controller.tts_mode}  ·  Ngôn ngữ: {self.controller.tts_language}  ·  Giọng: {self.controller.voice_gender}", font=make_font("body"), text_color=self.colors["muted"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_sm))
+        if self.controller.voice_output_path:
+            ctk.CTkLabel(summary, text=f"Tệp voice mới nhất: {self.controller.voice_output_path}", font=make_font("small"), text_color=self.colors["muted"], wraplength=820).pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+        else:
+            ctk.CTkLabel(summary, text="Chưa có tệp voice được xuất trong phiên này.", font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+
+        prefs = self._card(scroll)
+        prefs.pack(fill="x", pady=(0, LAYOUT.gap))
+        ctk.CTkLabel(prefs, text="Thiết lập nhanh (tự động lưu)", font=make_font("subheading"), text_color=self.colors["text"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, LAYOUT.pad_xs))
+        mode_map = {"default": "Dùng nguồn mặc định khả dụng", "gtts": "gTTS (qua Internet)", "free": "TTS free (cục bộ)", "custom": "Endpoint riêng /audio/speech"}
+        quick_mode = ctk.StringVar(value=mode_map.get(self.controller.tts_mode, mode_map["default"]))
+        ctk.CTkOptionMenu(prefs, values=list(mode_map.values()), variable=quick_mode, command=lambda v: self.controller.save_audio_preferences(mode=next((k for k, lbl in mode_map.items() if lbl == v), "default"))).pack(fill="x", padx=LAYOUT.pad_md, pady=4)
+        quick_voice = ctk.StringVar(value=self.controller.voice_gender)
+        ctk.CTkSegmentedButton(prefs, values=["Nam", "Nữ"], variable=quick_voice, command=lambda v: self.controller.save_audio_preferences(voice=v)).pack(anchor="w", padx=LAYOUT.pad_md, pady=(4, LAYOUT.pad_md))
+        self._button(prefs, "Mở trình phát & xuất voice →", lambda: self._navigate("settings"), "primary").pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+
+    def _view_gateway_automation(self, page):
+        scroll = ctk.CTkScrollableFrame(page, fg_color="transparent")
+        scroll.pack(fill="both", expand=True)
+        gw = self._card(scroll)
+        gw.pack(fill="x", pady=(0, LAYOUT.gap))
+        head = ctk.CTkFrame(gw, fg_color="transparent")
+        head.pack(fill="x", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, 4))
+        ctk.CTkLabel(head, text="Gateway bên thứ ba", font=make_font("heading"), text_color=self.colors["text"]).pack(side="left")
+        self._status_badge(head, "Sẵn sàng" if self.controller.gateway_configured else "Chưa cấu hình", "success" if self.controller.gateway_configured else "warning").pack(side="right")
+        ctk.CTkLabel(gw, text=f"URL: {self.controller.gateway_url or 'Chưa thiết lập'}  ·  Model: {self.controller.gateway_model or 'Chưa chọn'}", font=make_font("body"), text_color=self.colors["muted"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_sm))
+        self._button(gw, "Cấu hình Gateway →", lambda: (self.controller.select_api_section("gateway"), self._navigate("settings")), "secondary").pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+
+        mxh = self._card(scroll)
+        mxh.pack(fill="x", pady=(0, LAYOUT.gap))
+        ctk.CTkLabel(mxh, text="Kênh MXH & Automation an toàn", font=make_font("heading"), text_color=self.colors["text"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, 4))
+        count = len(self.controller.social_accounts_state.get("accounts", []))
+        ctk.CTkLabel(mxh, text=f"Đã lưu {count} tài khoản MXH. Mọi thao tác đăng đều yêu cầu xem trước và xác nhận thủ công — không có tải lên tự động.", font=make_font("body"), text_color=self.colors["muted"], wraplength=820, justify="left").pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_sm))
+        self._button(mxh, "Mở màn hình Đăng lên MXH →", self._channel, "primary").pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+
+    def _view_logs(self, page):
+        card = self._card(page)
+        card.pack(fill="both", expand=True)
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.pack(fill="x", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, LAYOUT.pad_xs))
+        ctk.CTkLabel(head, text="Nhật ký hoạt động an toàn", font=make_font("heading"), text_color=self.colors["text"]).pack(side="left")
+        self._button(head, "Sao chép", self._copy_logs, "secondary", width=90).pack(side="right", padx=(LAYOUT.pad_xs, 0))
+        self._button(head, "Xóa log", self._clear_logs, "ghost", width=80).pack(side="right")
+        ctk.CTkLabel(card, text="Traceback thô và khóa API luôn được lọc khỏi nhật ký.", font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_xs))
+        self.full_log_box = ctk.CTkTextbox(card, wrap="word")
+        style_textbox(self.full_log_box, mono=True, mode=self.theme_mode)
+        self.full_log_box.pack(fill="both", expand=True, padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+        self._filter_logs()
+
+    def _log(self, level, message):
+        safe = str(message).split("Traceback (most recent call last):", 1)[0].strip()
+        for name in ("secret_ref", "official_ref_entry", "tts_secret_entry", "image_api_secret", "social_api_secret"):
+            widget = getattr(self, name, None)
+            try:
+                secret = widget.get().strip()
+                if secret: safe = safe.replace(secret, mask_secret_preview(secret))
+            except Exception: pass
+        if "Traceback" in safe or "API key" in safe or "secret" in safe.lower(): safe = "Đã xảy ra lỗi; hãy kiểm tra cấu hình và thử lại."
+        line = f"{level}  {safe}"
+        self._log_records.append((level, line))
+        if hasattr(self, "log_box"): self._filter_logs()
+        if hasattr(self, "status_label"): self.status_label.configure(text=safe[:160])
+
+    def _filter_logs(self, _choice=None):
+        choice = self.log_level.get() if hasattr(self, "log_level") else "Tất cả"
+        mapping = {"Thông tin": "INFO", "Cảnh báo": "WARN", "Lỗi": "ERROR"}
+        rows = [line for level, line in self._log_records if choice == "Tất cả" or level == mapping.get(choice)]
+        content = "\n".join(rows[-200:])
+        if hasattr(self, "log_box"):
+            self.log_box.delete("1.0", "end"); self.log_box.insert("1.0", content)
+        if hasattr(self, "full_log_box"):
+            try:
+                if self.full_log_box.winfo_exists():
+                    self.full_log_box.delete("1.0", "end"); self.full_log_box.insert("1.0", content)
+            except Exception:
+                pass
+
+    def _copy_logs(self):
+        self.root.clipboard_clear(); self.root.clipboard_append("\n".join(line for _, line in self._log_records)); return True
+
+    def _clear_logs(self): self._log_records.clear(); self._filter_logs(); self._log("INFO", "Nhật ký đã được xóa.")
 
     def _clear(self):
+        if self.page is None:
+            return
         for child in self.page.winfo_children(): child.destroy()
         self.assistant_panel = None
 
-    def _render_screen(self):
-        {"dashboard": self._dashboard, "settings": self._settings, "channel": self._channel}[self.controller.screen]()
+    def _apply_theme_to_page(self):
+        """Restyle active controls from semantic tokens while preserving button variants."""
+        def visit(parent):
+            try: children = parent.winfo_children()
+            except Exception: return
+            for widget in children:
+                try:
+                    if isinstance(widget, ctk.CTkButton):
+                        variant = getattr(widget, "_vide_variant", None)
+                        if variant is None:
+                            variant = "primary" if getattr(widget, "_vide_primary", False) else "secondary"
+                        style_button(widget, variant, mode=self.theme_mode)
+                    elif isinstance(widget, ctk.CTkEntry): style_entry(widget, mode=self.theme_mode)
+                    elif isinstance(widget, ctk.CTkTextbox): style_textbox(widget, mode=self.theme_mode)
+                    elif isinstance(widget, ctk.CTkFrame) and getattr(widget, "_vide_card", False):
+                        style_card(widget, elevated=bool(getattr(widget, "_vide_elevated", False)), mode=self.theme_mode)
+                except Exception: pass
+                visit(widget)
+        visit(self.page)
 
     def _heading(self, title, subtitle):
-        row = ctk.CTkFrame(self.page, fg_color="transparent"); row.pack(fill="x")
-        ctk.CTkLabel(row, text=title, font=ctk.CTkFont(size=27, weight="bold"), text_color=self.colors["text"]).pack(side="left", anchor="w", pady=(4, 3))
-        ctk.CTkButton(row, text="☀ Sáng" if self.dark else "☾ Tối", width=104, height=36, command=self._toggle_theme).pack(side="right", padx=(0, 8))
-        ctk.CTkLabel(self.page, text=subtitle, text_color=self.colors["muted"]).pack(anchor="w", pady=(0, 20))
-
-    def _account_changed(self, value):
-        if value == "+ Account mới...":
-            import tkinter.simpledialog as simpledialog
-            value = simpledialog.askstring("Account", "Tên account mới:", parent=self.root)
-            if not value: return
-        self.controller.select_account(value)
-        self.account_menu.configure(values=[*self.controller.account_names, "+ Account mới..."])
-        self.account_menu.set(value)
+        self.heading_label.configure(text=title); self.subtitle_label.configure(text=subtitle)
 
     def _toggle_theme(self):
-        self.controller.set_dark_mode()
-        ctk.set_appearance_mode("Dark" if self.dark else "Light")
-        self._render_screen()
+        self.theme_mode = "light" if self.dark else "dark"
+        apply_appearance_mode(self.theme_mode)
+        self.controller.dark_mode = self.dark
+        p = PALETTES[self.theme_mode]
+        if hasattr(self, "root"):
+            self.root.configure(fg_color=p.bg_app)
+        if hasattr(self, "shell"):
+            self.shell.configure(fg_color=p.bg_app)
+        if hasattr(self, "sidebar"):
+            self.sidebar.configure(fg_color=p.bg_sidebar)
+        if hasattr(self, "brand"):
+            self.brand.configure(text_color=p.text_primary)
+        if hasattr(self, "theme_button"):
+            self.theme_button.configure(text="☾  Giao diện tối" if self.dark else "☼  Giao diện sáng")
+            style_button(self.theme_button, "secondary", mode=self.theme_mode)
+        if hasattr(self, "right"):
+            self.right.configure(fg_color=p.bg_app)
+        if hasattr(self, "header"):
+            self.header.configure(fg_color=p.bg_app)
+        if hasattr(self, "heading_label"):
+            self.heading_label.configure(text_color=p.text_primary)
+        if hasattr(self, "subtitle_label"):
+            self.subtitle_label.configure(text_color=p.text_muted)
+        if hasattr(self, "bottom"):
+            self.bottom.configure(fg_color=p.bg_sidebar)
+        if hasattr(self, "status_label"):
+            self.status_label.configure(text_color=p.text_muted)
+        if hasattr(self, "brand_sub"):
+            self.brand_sub.configure(text_color=p.text_muted)
+        if hasattr(self, "full_log_box"):
+            try:
+                if self.full_log_box.winfo_exists():
+                    style_textbox(self.full_log_box, mono=True, mode=self.theme_mode)
+            except Exception:
+                pass
+        if hasattr(self, "log_box"):
+            style_textbox(self.log_box, mono=True, mode=self.theme_mode)
+        if hasattr(self, "nav_buttons") and hasattr(self, "_active_route"):
+            self._set_active_nav(self._active_route)
+        self._apply_theme_to_page()
 
     def _dashboard(self):
-        self.controller.navigate("dashboard"); self._clear()
-        self._heading("Bạn muốn tạo nội dung gì?", "Bắt đầu đơn giản — có thể thêm các dạng nội dung khác sau này.")
-        ctk.CTkButton(self.page, text="♫\n\nAudio\n\nTạo truyện audio với giọng đọc AI và ảnh tĩnh", width=330, height=235, corner_radius=20,
-                      fg_color=self.colors["card"], hover_color=self.colors["soft"], text_color=self.colors["text"], border_width=1,
-                      border_color=self.colors["border"], font=ctk.CTkFont(size=20, weight="bold"), command=self._settings).pack(anchor="nw", pady=8)
-        self._bubble()
+        self._navigate("dashboard")
 
-    def _label(self, parent, text): ctk.CTkLabel(parent, text=text, font=ctk.CTkFont(size=15, weight="bold"), text_color=self.colors["text"]).pack(anchor="w", padx=16, pady=(12, 5))
+    def _label(self, parent, text): ctk.CTkLabel(parent, text=text, font=make_font("subheading"), text_color=self.colors["text"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, LAYOUT.pad_xs))
 
     def _settings(self):
         self.controller.navigate("settings"); self._clear()
         self._heading("Thiết lập Audio", "Chọn thể loại, nhân vật, mô hình và giọng đọc.")
+        stepper = self._card(self.page, corner_radius=12)
+        stepper.pack(fill="x", pady=(0, LAYOUT.gap))
+        step_row = ctk.CTkFrame(stepper, fg_color="transparent")
+        step_row.pack(fill="x", padx=LAYOUT.pad_md, pady=LAYOUT.pad_sm)
+        steps_info = [
+            ("① Ý tưởng", "success" if self.controller.genres else "info"),
+            (f"② Kịch bản · {self.controller.script_step_status}", "success" if self.controller.script_step_status == "Hoàn tất" else "error" if self.controller.script_step_status == "Thất bại" else "muted"),
+            (f"③ Voice · {self.controller.tts_step_status}", "success" if self.controller.tts_step_status == "Hoàn tất" else "error" if self.controller.tts_step_status == "Thất bại" else "muted"),
+            (f"④ Clip · {self.controller.clip_status}", "success" if self.controller.generated_clip_path else "muted"),
+        ]
+        for label, tone in steps_info:
+            self._status_badge(step_row, label, tone).pack(side="left", padx=(0, LAYOUT.pad_sm))
         body = ctk.CTkScrollableFrame(self.page, fg_color="transparent"); body.pack(fill="both", expand=True)
-        left = ctk.CTkFrame(body, fg_color=self.colors["card"], corner_radius=16); left.pack(side="left", fill="both", expand=True, padx=(0, 10))
-        right = ctk.CTkFrame(body, fg_color=self.colors["card"], corner_radius=16); right.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        left = self._card(body); left.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        right = self._card(body); right.pack(side="left", fill="both", expand=True, padx=(8, 0))
         self._label(left, "Thể loại · chọn nhiều")
         checks = ctk.CTkFrame(left, fg_color="transparent"); checks.pack(fill="x", padx=12)
         self.genre_vars = {}
@@ -870,13 +1317,14 @@ class VideDesktopApp:
             ctk.CTkCheckBox(checks, text=genre, variable=var, command=lambda name=genre, value=var: self.controller.select_genre(name, value.get())).grid(row=i//2, column=i%2, sticky="w", padx=4, pady=5)
         add = ctk.CTkFrame(left, fg_color="transparent"); add.pack(fill="x", padx=14, pady=7)
         self.genre_entry = ctk.CTkEntry(add, placeholder_text="Thể loại mới"); self.genre_entry.pack(side="left", fill="x", expand=True)
-        ctk.CTkButton(add, text="+", width=42, command=self._add_genre).pack(side="left", padx=5)
+        self._button(add, "+", self._add_genre, "secondary", width=42).pack(side="left", padx=5)
         self.genre_info = ctk.CTkLabel(left, text="", anchor="w", text_color=self.colors["muted"]); self.genre_info.pack(fill="x", padx=16)
         self._label(left, "Nhân vật chính"); self.character = ctk.StringVar(value=self.controller.main_character)
         ctk.CTkSegmentedButton(left, values=["Nam", "Nữ"], variable=self.character, command=lambda value: setattr(self.controller, "main_character", value)).pack(anchor="w", padx=16)
         self._label(left, "Ending"); self.ending = ctk.StringVar(value=self.controller.ending)
         ctk.CTkSegmentedButton(left, values=["Bad Ending", "Open Ending", "Good Ending"], variable=self.ending, command=lambda value: setattr(self.controller, "ending", value)).pack(fill="x", padx=16)
-        self._label(left, "Số chương"); self.chapter = ctk.CTkEntry(left, width=130); self.chapter.insert(0, str(self.controller.chapter_count)); self.chapter.pack(anchor="w", padx=16, pady=(0, 14))
+        self._label(left, "Số chương"); self.chapter = ctk.CTkEntry(left, width=130); self.chapter.insert(0, str(self.controller.chapter_count)); self.chapter.pack(anchor="w", padx=16, pady=(0, 4))
+        ctk.CTkLabel(left, text="Mỗi chương cần > 1.500 từ trước khi xuất voice / đăng bài.", font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", padx=16, pady=(0, 14))
         self._render_model_picker(right)
         if self.controller.api_section is None:
             self.controller.select_api_section("official")
@@ -895,8 +1343,10 @@ class VideDesktopApp:
         ctk.CTkCheckBox(agent_row, text="Bối cảnh", variable=self.context_agent_var, command=lambda: setattr(self.controller, "context_agent_enabled", bool(self.context_agent_var.get()))).pack(side="left", padx=4)
         ctk.CTkCheckBox(agent_row, text="Tâm lý", variable=self.psychology_agent_var, command=lambda: setattr(self.controller, "psychology_agent_enabled", bool(self.psychology_agent_var.get()))).pack(side="left", padx=4)
         self.run_test_button = ctk.CTkButton(right, text="Chạy thử · Bước 1", command=self._run_configuration_test)
-        self.run_test_button.pack(anchor="w", padx=16, pady=(4, 4))
+        self.run_test_button._vide_variant = "primary"
+        self.run_test_button.pack(anchor="w", padx=16, pady=(6, 4))
         self.export_voice_button = ctk.CTkButton(right, text="Xuất voice · Bước 2", command=self._export_voice, state="disabled")
+        self.export_voice_button._vide_variant = "secondary"
         self.export_voice_button.pack(anchor="w", padx=16, pady=(0, 8))
         self._label(right, "Voice / TTS · độc lập với LLM")
         mode_labels = {"default": "Dùng nguồn mặc định khả dụng", "gtts": "gTTS (qua Internet)", "free": "TTS free (cục bộ)", "custom": "Endpoint riêng /audio/speech"}
@@ -907,25 +1357,25 @@ class VideDesktopApp:
         ctk.CTkOptionMenu(right, values=list(language_labels.values()), variable=self.tts_language, command=self._tts_language_changed).pack(fill="x", padx=16, pady=(2, 4))
         self.tts_free_status = ctk.CTkLabel(right, text="TTS free: phát hiện engine khi chạy thử.", text_color=self.colors["muted"])
         self.tts_free_status.pack(anchor="w", padx=16, pady=(0, 3))
-        self.tts_config_panel = ctk.CTkFrame(right, fg_color=self.colors["soft"], corner_radius=10)
+        self.tts_config_panel = self._card(right, elevated=True, corner_radius=10)
         self.tts_url_entry = ctk.CTkEntry(self.tts_config_panel, placeholder_text="URL TTS (base URL, endpoint /audio/speech)"); self.tts_url_entry.pack(fill="x", padx=8, pady=(8, 3))
         self.tts_model_entry = ctk.CTkEntry(self.tts_config_panel, placeholder_text="Model TTS (mặc định tts-1)"); self.tts_model_entry.insert(0, self.controller.tts_model); self.tts_model_entry.pack(fill="x", padx=8, pady=3)
         self.tts_secret_entry = ctk.CTkEntry(self.tts_config_panel, placeholder_text="API key hoặc secret_ref riêng cho TTS", show="•"); self.tts_secret_entry.pack(fill="x", padx=8, pady=3)
-        ctk.CTkButton(self.tts_config_panel, text="Lưu nguồn Voice / TTS an toàn", command=self._save_tts).pack(anchor="w", padx=8, pady=4)
+        self._button(self.tts_config_panel, "Lưu nguồn Voice / TTS an toàn", self._save_tts, "secondary").pack(anchor="w", padx=8, pady=4)
         self.tts_status = ctk.CTkLabel(self.tts_config_panel, text="TTS riêng chưa cấu hình", text_color=self.colors["muted"]); self.tts_status.pack(anchor="w", padx=8, pady=(0, 6))
         self.tts_config_panel.pack(fill="x", padx=14, pady=(0, 5))
         self._label(right, "Chọn voice · giọng xuất")
         self.voice = ctk.StringVar(value=self.controller.voice_gender)
         ctk.CTkSegmentedButton(right, values=["Nam", "Nữ"], variable=self.voice, command=self._voice_changed).pack(anchor="center", padx=16, pady=4)
-        ctk.CTkLabel(right, text="Ngôn ngữ TTS và voice được giữ khi chuyển trang / mở lại ứng dụng.", text_color=self.colors["muted"]).pack(anchor="w", padx=16, pady=(0, 3))
-        player = ctk.CTkFrame(right, fg_color=self.colors["soft"], corner_radius=14); player.pack(fill="x", padx=14, pady=(6, 8))
-        ctk.CTkLabel(player, text="Nghe thử · 00:27–00:30", font=ctk.CTkFont(size=15, weight="bold"), text_color=self.colors["text"]).pack(pady=(10, 2))
+        ctk.CTkLabel(right, text="Ngôn ngữ TTS và voice được giữ khi chuyển trang / mở lại ứng dụng.", font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", padx=16, pady=(0, 3))
+        player = self._card(right, elevated=True, corner_radius=14); player.pack(fill="x", padx=14, pady=(6, 10))
+        ctk.CTkLabel(player, text="Nghe thử · 00:27–00:30", font=make_font("subheading"), text_color=self.colors["text"]).pack(pady=(10, 2))
         self.progress = ctk.CTkProgressBar(player); self.progress.pack(fill="x", padx=16, pady=7)
         self.progress.set(self.controller.preview_position_seconds / 30)
         player_controls = ctk.CTkFrame(player, fg_color="transparent"); player_controls.pack(pady=4)
-        self.preview_button = ctk.CTkButton(player_controls, text=self._preview_icon(), width=58, height=48, font=ctk.CTkFont(size=22), command=self._toggle_preview)
+        self.preview_button = self._button(player_controls, self._preview_icon(), self._toggle_preview, "primary", width=58, height=44)
         self.preview_button.pack(side="left", padx=4)
-        ctk.CTkButton(player_controls, text="■ Dừng", width=82, height=42, command=self._stop_preview).pack(side="left", padx=4)
+        self._button(player_controls, "■ Dừng", self._stop_preview, "secondary", width=86, height=40).pack(side="left", padx=4)
         self.voice_player = None
         self.preview_label = ctk.CTkLabel(player, text=self._preview_text(), text_color=self.colors["muted"]); self.preview_label.pack(pady=(2, 10))
         self.tts_progress_bar = ctk.CTkProgressBar(self.page)
@@ -948,6 +1398,8 @@ class VideDesktopApp:
 
     def _save_aux_api(self, kind):
         url_entry, model_entry, secret_entry = ((self.image_api_url, self.image_api_model, self.image_api_secret) if kind == "image" else (self.social_api_url, self.social_api_model, self.social_api_secret))
+        from tkinter import messagebox
+        if not messagebox.askyesno("Lưu cấu hình API", f"Ghi cấu hình {kind} vào api_config.json?", parent=self.root): return False
         result = self.controller.save_aux_api(kind, url=url_entry.get(), model=model_entry.get(), secret_ref=secret_entry.get())
         if result.get("ok"):
             secret_entry.delete(0, "end")
@@ -1029,6 +1481,8 @@ class VideDesktopApp:
         if not self.controller.tts_url or not self.controller.tts_secret_ref:
             self.tts_status.configure(text="Cần URL và API key/secret_ref; key được lưu an toàn.", text_color="#d34b52")
             return
+        from tkinter import messagebox
+        if self.controller.tts_configured and not messagebox.askyesno("Ghi đè cấu hình", "Thay thế cấu hình TTS đã lưu?", parent=self.root): return False
         from src.backend.api_config_service import save_api_provider
         result = save_api_provider({
             "provider_id": "desktop_tts_custom", "display_name": "Voice TTS riêng", "vendor": "custom_tts",
@@ -1129,6 +1583,8 @@ class VideDesktopApp:
             self.controller.set_official_model(value, filter_type=self.filter_var.get())
 
     def _save_official(self):
+        from tkinter import messagebox
+        if self.controller.official_configured and not messagebox.askyesno("Ghi đè cấu hình", "Thay thế API chính hãng đã lưu?", parent=self.root): return False
         result = self.controller.save_official_api(self.official_ref_entry.get())
         if result.get("ok"):
             self.official_ref_entry.delete(0, "end")
@@ -1138,6 +1594,8 @@ class VideDesktopApp:
         self._toggle_api_section("gateway")
 
     def _save_gateway(self):
+        from tkinter import messagebox
+        if self.controller.gateway_configured and not messagebox.askyesno("Ghi đè cấu hình", "Thay thế gateway đã lưu?", parent=self.root): return False
         self.controller.set_model("third_party_gateway", url=self.url.get(), model=self.model_name.get(), secret_ref=self.secret_ref.get())
         result = self.controller.save_gateway_api()
         if result.get("ok"):
@@ -1254,9 +1712,12 @@ class VideDesktopApp:
         self.controller.script_step_status, self.controller.tts_step_status = "Đang chạy", "Chờ bước 1"
         self._update_step_labels()
         self.config_test_status.configure(text="Đang thực hiện Bước 1: Viết kịch bản (LLM)…", text_color=self.colors["muted"])
-        try:
-            result = self.controller.generate_audio(genres=self.controller.genres, character=self.character.get(),
-                ending=self.ending.get(), chapter_count=count, voice=self.voice.get())
+        genres = list(self.controller.genres)
+        character = self.character.get()
+        ending = self.ending.get()
+        voice = self.voice.get()
+
+        def _finish_success(result):
             self._update_step_labels()
             if hasattr(self, "tts_progress_bar"):
                 self.tts_progress_bar.set(self.controller.tts_progress)
@@ -1265,9 +1726,12 @@ class VideDesktopApp:
                 self.export_voice_button.configure(state="normal")
             if hasattr(self, "preview_label"):
                 self.preview_label.configure(text="Kịch bản đã tạo · chưa xuất voice.")
+            if hasattr(self, "run_test_button"):
+                self.run_test_button.configure(state="normal", text="Chạy thử · Bước 1")
             return {"ok": True, "mode": "script_only", "script_status": self.controller.script_step_status,
                     "tts_status": self.controller.tts_step_status, "result": result}
-        except Exception as exc:
+
+        def _finish_error(exc):
             message = str(exc)
             if message.startswith("Bước 1:") and self.controller.script_step_status == "Hoàn tất":
                 self.controller.script_step_status = "Thất bại"
@@ -1280,11 +1744,35 @@ class VideDesktopApp:
             self._update_step_labels()
             self.config_test_status.configure(text=message, text_color="#d34b52")
             if hasattr(self, "preview_label"): self.preview_label.configure(text="Voice chưa được tạo.")
+            if hasattr(self, "run_test_button"):
+                self.run_test_button.configure(state="normal", text="Chạy thử · Bước 1")
             return {"ok": False, "mode": "provider_generation", "script_status": self.controller.script_step_status,
                     "tts_status": self.controller.tts_step_status, "error": message}
-        finally:
-            if hasattr(self, "run_test_button"):
-                self.run_test_button.configure(state="normal", text="Chạy thử")
+
+        root = getattr(self, "root", None)
+        if root is not None and hasattr(root, "after"):
+            self.controller.progress_callback = lambda _stage, _status, progress: root.after(
+                0, lambda p=progress: self.tts_progress_bar.set(p) if hasattr(self, "tts_progress_bar") else None
+            )
+
+            def _worker():
+                try:
+                    result = self.controller.generate_audio(
+                        genres=genres, character=character, ending=ending, chapter_count=count, voice=voice
+                    )
+                    root.after(0, lambda r=result: _finish_success(r))
+                except Exception as exc:
+                    root.after(0, lambda e=exc: _finish_error(e))
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return {"ok": True, "mode": "async_started"}
+
+        try:
+            result = self.controller.generate_audio(genres=genres, character=character,
+                ending=ending, chapter_count=count, voice=voice)
+            return _finish_success(result)
+        except Exception as exc:
+            return _finish_error(exc)
 
     def _export_voice(self):
         if not self.controller.generated_script_text:
@@ -1295,23 +1783,47 @@ class VideDesktopApp:
         if hasattr(self, "export_voice_button"):
             self.export_voice_button.configure(state="disabled", text="Đang xuất voice…")
         self.controller.progress_callback = lambda _stage, _status, progress: self.tts_progress_bar.set(progress) if hasattr(self, "tts_progress_bar") else None
-        try:
-            result = self.controller.export_voice()
+
+        def _finish_success(result):
             self._update_step_labels()
             # Export is deliberately separate from playback: the path is retained
             # and the user starts audio only by pressing the preview/play button.
             self.preview_label.configure(text=f"Voice đã tạo · {result.get('duration_seconds', 30)} giây · Sẵn sàng phát")
             self.config_test_status.configure(text="Bước 2 hoàn tất: voice đã tạo. Bấm Chạy để phát.", text_color="#36a269")
+            if hasattr(self, "export_voice_button"):
+                self.export_voice_button.configure(state="normal" if self.controller.generated_script_text else "disabled", text="Xuất voice · Bước 2")
             return {"ok": True, "result": result}
-        except Exception as exc:
+
+        def _finish_error(exc):
             self._update_step_labels()
             self.config_test_status.configure(text=str(exc), text_color="#d34b52")
             if hasattr(self, "preview_label"):
                 self.preview_label.configure(text=str(exc))
-            return {"ok": False, "error": str(exc)}
-        finally:
             if hasattr(self, "export_voice_button"):
                 self.export_voice_button.configure(state="normal" if self.controller.generated_script_text else "disabled", text="Xuất voice · Bước 2")
+            return {"ok": False, "error": str(exc)}
+
+        root = getattr(self, "root", None)
+        if root is not None and hasattr(root, "after"):
+            self.controller.progress_callback = lambda _stage, _status, progress: root.after(
+                0, lambda p=progress: self.tts_progress_bar.set(p) if hasattr(self, "tts_progress_bar") else None
+            )
+
+            def _worker():
+                try:
+                    result = self.controller.export_voice()
+                    root.after(0, lambda r=result: _finish_success(r))
+                except Exception as exc:
+                    root.after(0, lambda e=exc: _finish_error(e))
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return {"ok": True, "mode": "async_started"}
+
+        try:
+            result = self.controller.export_voice()
+            return _finish_success(result)
+        except Exception as exc:
+            return _finish_error(exc)
 
     def _update_step_labels(self):
         if hasattr(self, "script_step_label"):
@@ -1361,56 +1873,61 @@ class VideDesktopApp:
 
     def _channel(self):
         self.controller.navigate("channel"); self._clear(); self._heading("Đăng lên MXH", "Soạn, xem trước và kiểm tra từng bước. Không tải lên tự động.")
-        card = ctk.CTkFrame(self.page, fg_color=self.colors["card"], corner_radius=18); card.pack(fill="both", expand=True, pady=(0, 6))
-        form = ctk.CTkFrame(card, fg_color="transparent"); form.pack(fill="both", expand=True, padx=16, pady=10)
+        body = ctk.CTkScrollableFrame(self.page, fg_color="transparent"); body.pack(fill="both", expand=True)
+        left_card = self._card(body); left_card.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=(0, 6))
+        right_card = self._card(body); right_card.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=(0, 6))
+        form = ctk.CTkFrame(left_card, fg_color="transparent"); form.pack(fill="both", expand=True, padx=LAYOUT.pad_md, pady=LAYOUT.pad_md)
+        media = ctk.CTkFrame(right_card, fg_color="transparent"); media.pack(fill="both", expand=True, padx=LAYOUT.pad_md, pady=LAYOUT.pad_md)
+        ctk.CTkLabel(form, text="Nội dung & Tài khoản", font=make_font("subheading"), text_color=self.colors["text"]).pack(anchor="w", pady=(0, 6))
         ctk.CTkLabel(form, text="Nền tảng", text_color=self.colors["text"]).pack(anchor="w", pady=(2, 3))
         self.social_platform_var = ctk.StringVar(value=self.controller.social_platform)
-        ctk.CTkOptionMenu(form, values=list(PLATFORMS), variable=self.social_platform_var, command=self._social_refresh).pack(fill="x", pady=(0, 5))
+        ctk.CTkOptionMenu(form, values=list(PLATFORMS), variable=self.social_platform_var, command=self._social_refresh).pack(fill="x", pady=(0, 6))
         account_ids = [item["id"] for item in self.controller.social_accounts_state["accounts"]]
         self.social_account_var = ctk.StringVar(value=self.controller.social_account_id)
-        account_row = ctk.CTkFrame(form, fg_color="transparent"); account_row.pack(fill="x", pady=(0, 5))
+        account_row = ctk.CTkFrame(form, fg_color="transparent"); account_row.pack(fill="x", pady=(0, 6))
         self.social_account_menu = ctk.CTkOptionMenu(account_row, values=account_ids or ["(Chưa có tài khoản)"], variable=self.social_account_var, command=self._social_account_changed)
         self.social_account_menu.pack(side="left", fill="x", expand=True)
-        ctk.CTkButton(account_row, text="+ Tài khoản", width=95, command=self._social_add_account).pack(side="left", padx=4)
-        ctk.CTkButton(account_row, text="Cập nhật", width=85, command=self._social_update_account).pack(side="left", padx=4)
-        ctk.CTkButton(account_row, text="Xóa tài khoản", width=100, command=self._social_delete_account).pack(side="left")
+        self._button(account_row, "+ Tài khoản", self._social_add_account, "secondary", width=98).pack(side="left", padx=4)
+        self._button(account_row, "Cập nhật", self._social_update_account, "ghost", width=80).pack(side="left", padx=2)
+        self._button(account_row, "Xóa tài khoản", self._social_delete_account, "danger", width=102).pack(side="left", padx=(2, 0))
         ctk.CTkLabel(form, text="Tiêu đề", text_color=self.colors["text"]).pack(anchor="w")
-        self.social_title_entry = ctk.CTkEntry(form, placeholder_text="Tiêu đề bài đăng"); self.social_title_entry.pack(fill="x", pady=(2, 4))
+        self.social_title_entry = ctk.CTkEntry(form, placeholder_text="Tiêu đề bài đăng"); self.social_title_entry.pack(fill="x", pady=(2, 6))
         self.social_title_entry.insert(0, self.controller.social_title or suggested_title(self.controller.generated_script_text, self.controller.creative_brief, self.controller.social_content))
-        schedule_row = ctk.CTkFrame(form, fg_color="transparent"); schedule_row.pack(fill="x", pady=(0, 5))
+        schedule_row = ctk.CTkFrame(form, fg_color="transparent"); schedule_row.pack(fill="x", pady=(0, 6))
         ctk.CTkLabel(schedule_row, text="Lịch đăng (ISO, giờ địa phương)").pack(side="left", padx=(0, 8))
         self.social_schedule_entry = ctk.CTkEntry(schedule_row, placeholder_text="YYYY-MM-DDTHH:MM")
         self.social_schedule_entry.insert(0, self.controller.social_schedule)
         self.social_schedule_entry.pack(side="left", fill="x", expand=True)
         ctk.CTkLabel(form, text="Nội dung", text_color=self.colors["text"]).pack(anchor="w")
-        self.social_content_entry = ctk.CTkTextbox(form, height=90, wrap="word"); self.social_content_entry.pack(fill="x", pady=(2, 6))
+        self.social_content_entry = ctk.CTkTextbox(form, height=130, wrap="word"); self.social_content_entry.pack(fill="both", expand=True, pady=(2, 6))
         if self.controller.social_content: self.social_content_entry.insert("1.0", self.controller.social_content)
-        ctk.CTkLabel(form, text="Nguồn hình ảnh", text_color=self.colors["text"]).pack(anchor="w")
+
+        ctk.CTkLabel(media, text="Nguồn hình ảnh", font=make_font("subheading"), text_color=self.colors["text"]).pack(anchor="w", pady=(0, 4))
         self.image_mode_var = ctk.StringVar(value=self.controller.image_mode)
-        ctk.CTkSegmentedButton(form, values=list(IMAGE_MODES), variable=self.image_mode_var, command=self._image_mode_changed).pack(fill="x", pady=(2, 4))
-        image_row = ctk.CTkFrame(form, fg_color="transparent"); image_row.pack(fill="x", pady=(0, 5))
-        self.static_image_label = ctk.CTkLabel(image_row, text=self.controller.static_image_path or "Ảnh nền mặc định sẽ được tạo nếu chưa chọn file.", text_color=self.colors["muted"])
+        ctk.CTkSegmentedButton(media, values=list(IMAGE_MODES), variable=self.image_mode_var, command=self._image_mode_changed).pack(fill="x", pady=(2, 6))
+        image_row = ctk.CTkFrame(media, fg_color="transparent"); image_row.pack(fill="x", pady=(0, 6))
+        self.static_image_label = ctk.CTkLabel(image_row, text=self.controller.static_image_path or "Ảnh nền mặc định sẽ được tạo nếu chưa chọn file.", text_color=self.colors["muted"], wraplength=320, justify="left")
         self.static_image_label.pack(side="left", fill="x", expand=True, anchor="w")
-        ctk.CTkButton(image_row, text="Chọn ảnh tĩnh…", command=self._choose_static_image).pack(side="right", padx=(5, 0))
-        ctk.CTkLabel(form, text="Phần xem video để kiểm tra · clip cuối cùng", text_color=self.colors["text"]).pack(anchor="w")
-        self.clip_info_label = ctk.CTkLabel(form, text=self._clip_display_text(), text_color=self.colors["muted"], anchor="w", justify="left", wraplength=850)
-        self.clip_info_label.pack(fill="x", pady=(2, 3))
-        clip_actions = ctk.CTkFrame(form, fg_color="transparent"); clip_actions.pack(fill="x", pady=(0, 5))
-        ctk.CTkButton(clip_actions, text="Dựng / Làm mới clip", command=self._build_clip).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(clip_actions, text="Xem / Mở clip", command=self._open_clip).pack(side="left", padx=5)
+        self._button(image_row, "Chọn ảnh tĩnh…", self._choose_static_image, "secondary").pack(side="right", padx=(6, 0))
+        ctk.CTkLabel(media, text="Phần xem video để kiểm tra · clip cuối cùng", font=make_font("subheading"), text_color=self.colors["text"]).pack(anchor="w", pady=(6, 2))
+        self.clip_info_label = ctk.CTkLabel(media, text=self._clip_display_text(), text_color=self.colors["muted"], anchor="w", justify="left", wraplength=420)
+        self.clip_info_label.pack(fill="x", pady=(2, 4))
+        clip_actions = ctk.CTkFrame(media, fg_color="transparent"); clip_actions.pack(fill="x", pady=(0, 6))
+        self._button(clip_actions, command=self._build_clip, variant="secondary", text="Dựng / Làm mới clip").pack(side="left", padx=(0, 6))
+        self._button(clip_actions, command=self._open_clip, variant="ghost", text="Xem / Mở clip").pack(side="left")
         linked = "Kịch bản: có" if self.controller.generated_script_text else "Kịch bản: chưa có"
         linked += " · Voice: có" if self.controller.voice_output_path else " · Voice: chưa có"
-        ctk.CTkLabel(form, text=linked, text_color=self.colors["muted"]).pack(anchor="w", pady=(0, 5))
-        self.social_preview = ctk.CTkTextbox(form, height=115, wrap="word"); self.social_preview.pack(fill="both", expand=True, pady=(2, 5))
-        self.social_status_label = ctk.CTkLabel(form, text=self.controller.social_status, text_color=self.colors["muted"]); self.social_status_label.pack(anchor="w")
-        actions = ctk.CTkFrame(form, fg_color="transparent"); actions.pack(fill="x", pady=(5, 0))
-        ctk.CTkButton(actions, text="Xem trước / Chuẩn bị", command=self._social_prepare).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(actions, text="Lưu nháp cục bộ", command=self._social_draft).pack(side="left", padx=5)
-        ctk.CTkButton(actions, text="Kiểm tra trước khi đăng", command=self._social_check).pack(side="left", padx=5)
+        ctk.CTkLabel(media, text=linked, font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", pady=(0, 4))
+        self.social_preview = ctk.CTkTextbox(media, height=120, wrap="word"); self.social_preview.pack(fill="both", expand=True, pady=(2, 6))
+        self.social_status_label = ctk.CTkLabel(media, text=self.controller.social_status, text_color=self.colors["muted"], wraplength=420, justify="left"); self.social_status_label.pack(anchor="w")
         self.social_confirm_var = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(form, text="Tôi xác nhận thao tác Đăng là do tôi chủ động bấm", variable=self.social_confirm_var).pack(anchor="w", pady=(5, 0))
-        ctk.CTkButton(actions, text="Đăng", command=self._social_publish).pack(side="right", padx=(5, 0))
-        ctk.CTkButton(actions, text="Đánh dấu đã xuất bản", command=self._social_mark_published).pack(side="right", padx=(5, 0))
+        ctk.CTkCheckBox(media, text="Tôi xác nhận thao tác Đăng là do tôi chủ động bấm", variable=self.social_confirm_var).pack(anchor="w", pady=(6, 4))
+        actions = ctk.CTkFrame(self.page, fg_color="transparent"); actions.pack(fill="x", pady=(4, 0))
+        self._button(actions, "Xem trước / Chuẩn bị", self._social_prepare, "ghost").pack(side="left", padx=(0, 6))
+        self._button(actions, "Lưu nháp cục bộ", self._social_draft, "secondary").pack(side="left", padx=(0, 6))
+        self._button(actions, "Kiểm tra trước khi đăng", self._social_check, "secondary").pack(side="left")
+        self._button(actions, command=self._social_publish, variant="primary", text="Đăng").pack(side="right", padx=(6, 0))
+        self._button(actions, "Đánh dấu đã xuất bản", self._social_mark_published, "ghost").pack(side="right")
         self._social_render_preview()
         self._footer(self._back_to_settings, self._settings); self._bubble()
 
@@ -1519,6 +2036,9 @@ class VideDesktopApp:
     def _social_delete_account(self):
         account_id = self.social_account_var.get()
         if not account_id or account_id == "(Chưa có tài khoản)": return False
+        from tkinter import messagebox
+        if not messagebox.askyesno("Xóa tài khoản", f"Bạn có chắc muốn xóa tài khoản {account_id}?", parent=self.root):
+            return False
         self.controller.manage_social_account("delete", account_id=account_id)
         values = [item["id"] for item in self.controller.social_accounts_state["accounts"]] or ["(Chưa có tài khoản)"]
         self.social_account_menu.configure(values=values)
@@ -1556,6 +2076,11 @@ class VideDesktopApp:
         return result
 
     def _social_publish(self):
+        from tkinter import messagebox
+        if hasattr(self, "social_confirm_var") and not self.social_confirm_var.get():
+            self.social_status_label.configure(text="Xác nhận thao tác đăng trước khi tiếp tục.", text_color=PALETTES[self.theme_mode].warning)
+            return False
+        if not messagebox.askyesno("Xác nhận đăng", "Tiếp tục với thao tác đăng đã được kiểm tra?", parent=self.root): return False
         self._social_capture()
         post = self.controller.social_action("publish")
         check = post.get("check", {})

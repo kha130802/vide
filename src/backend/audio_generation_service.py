@@ -220,7 +220,8 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
             from src.backend.gtts_provider import synthesize_preview
             synthesized = synthesize_preview(text, language=str((tts_config or {}).get("language") or "vi"), output_path=output)
             output = _ensure_audio_file(output)
-            duration = min(30.0, max(1.0, round(len(text) / 14.0, 1)))
+            duration = _measure_audio_duration(output)
+            duration_measured = duration is not None
         except Exception as exc:
             report("tts", "failed")
             message = str(exc)
@@ -230,6 +231,7 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
             raise RuntimeError("Bước 2: không tạo được voice bằng gTTS; kiểm tra thư viện, ngôn ngữ và mạng.") from None
         report("tts", "complete")
         return {"ok": True, "text": text, "audio_path": str(output), "duration_seconds": duration,
+                "duration_measured": duration_measured,
                 "model": model, "tts_model": "gTTS", "tts_source": "gtts", "tts_language": synthesized["language"]}
 
     if tts_mode == "free":
@@ -254,20 +256,21 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
     tts_token = resolve_secret_ref((tts_provider.get("auth") or {}).get("secret_ref", ""))
     if tts_token:
         tts_token = str(tts_token).strip()
-    tts_base = str(tts_provider.get("base_url", "")).rstrip("/")
-    if not tts_token:
+    tts_base = _safe_api_url(str(tts_provider.get("base_url", "")))
+    if not tts_token or tts_token.startswith(("env:", "secretstore:")):
         report("tts", "failed")
         raise RuntimeError("Bước 2: chưa có nguồn TTS khả dụng. Cấu hình Voice/TTS riêng hoặc chọn GPT/Gateway hỗ trợ /audio/speech.")
-    if not tts_base.startswith(("https://", "http://")):
+    if not tts_base:
         report("tts", "failed")
         raise RuntimeError("Bước 2: URL endpoint TTS không hợp lệ.")
+    tts_endpoint = _join_endpoint(tts_base, "/audio/speech")
     report("tts", "running")
     output = (destination / "audio_preview.mp3").resolve()
     try:
         if speech_call:
             audio = speech_call(text=text, token=tts_token, provider=tts_provider, voice=request.get("voice"))
         else:
-            req = urllib.request.Request(tts_base + "/audio/speech", data=json.dumps({"model": tts_model,
+            req = urllib.request.Request(tts_endpoint, data=json.dumps({"model": tts_model,
                 "voice": "alloy" if request.get("voice") == "Nam" else "nova", "input": text, "response_format": "mp3"}).encode("utf-8"),
                 headers={"Authorization": f"Bearer {tts_token}", "Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(req, timeout=120) as response: audio = response.read()
@@ -320,8 +323,23 @@ def _synthesize_free(text: str, voice: str | None, *, output_dir: Path | None = 
     raise RuntimeError("Không tìm thấy edge-tts hoặc Windows SAPI khả dụng trên máy này.")
 
 
-def _trim_audio_to_preview(path: Path) -> float:
-    """Trim to 30 seconds when ffmpeg is available; retain valid audio otherwise."""
+def _measure_audio_duration(path: Path) -> float | None:
+    """Measure real audio duration with ffmpeg without rejecting short previews."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        probe = subprocess.run([ffmpeg, "-i", str(path)], capture_output=True, text=True, timeout=20, check=False)
+        match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", probe.stderr or "")
+        if not match:
+            return None
+        return round(int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3)), 2)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _trim_audio_to_preview(path: Path) -> float | None:
+    """Trim to 30 seconds when ffmpeg is available; validate real WAV duration otherwise."""
     path = Path(path).resolve()
     if not path.is_file() or path.stat().st_size <= 0:
         raise RuntimeError("Tệp voice đầu vào bị thiếu hoặc rỗng (0 byte).")
@@ -329,27 +347,24 @@ def _trim_audio_to_preview(path: Path) -> float:
     if not ffmpeg:
         if path.suffix.lower() == ".wav":
             import wave
-            temporary = path.with_name(path.stem + ".trim.wav")
             try:
                 with wave.open(str(path), "rb") as source:
-                    params = source.getparams()
-                    frames = source.readframes(int(source.getframerate() * 30))
-                    required = int(source.getframerate() * 30) * params.nchannels * params.sampwidth
-                    frames = frames[:required].ljust(required, b"\x00")
-                with wave.open(str(temporary), "wb") as output:
-                    output.setparams(params); output.writeframes(frames)
-                temporary.replace(path)
+                    frame_rate = source.getframerate()
+                    if frame_rate <= 0:
+                        raise RuntimeError("Tệp WAV nghe thử có tốc độ lấy mẫu không hợp lệ.")
+                    seconds = source.getnframes() / float(frame_rate)
+                if not 27 <= seconds <= 33:
+                    raise RuntimeError("Voice WAV chưa được đệm giả: thời lượng thực tế không nằm trong khoảng 27–33 giây.")
                 _ensure_audio_file(path)
-                return 30.0
+                return round(seconds, 2)
+            except RuntimeError:
+                raise
             except (OSError, wave.Error):
                 raise RuntimeError("Không thể xử lý WAV nghe thử cục bộ; kiểm tra định dạng và dung lượng tệp.") from None
-            finally:
-                try: temporary.unlink(missing_ok=True)
-                except OSError: pass
-        # gTTS and MP3 output are already usable; do not fail solely because ffmpeg is absent.
+        # gTTS and MP3 output remain usable when ffmpeg is absent, but duration is unmeasured.
         if path.suffix.lower() == ".mp3":
             _ensure_audio_file(path)
-            return 30.0
+            return None
         raise RuntimeError("Thiếu ffmpeg để xử lý định dạng voice này; chọn gTTS/MP3 hoặc cài ffmpeg.")
     temporary = path.with_name(path.stem + ".trim" + path.suffix)
     try:

@@ -157,8 +157,11 @@ def test_default_conversation_store_is_inside_allowed_package_and_persists_witho
     assert payload["routing"]["dispatched"] is False
     assert payload["routing"]["dispatched_agents"] == []
     assert payload["routing"]["skip_reason"] == "handler_unavailable"
+    from src.backend.paths import get_writable_data_dir
+
     record = subject._default_conversation_path("durable-missing-handler")
-    assert record.parent == Path(router_module.__file__).resolve().parent
+    assert record.parent == get_writable_data_dir() / "conversations"
+    assert Path(router_module.__file__).resolve().parent not in record.parents
     assert record.parent != Path.cwd()
     try:
         assert json.loads(record.read_text(encoding="utf-8")) == payload
@@ -292,8 +295,10 @@ def test_change_api_config_routes_opens_ui_and_never_adds_secret_to_payload():
                                           inferred_intent=infer("change_api_config", capability_group="tts"),
                                           project_state=state)
     assert payload["intent"]["target_module"] == "api_config"
-    assert state["open_config_ui"] is True
-    assert state["open_config_capability_group"] == "tts"
+    assert "open_config_ui" not in state
+    assert "open_config_capability_group" not in state
+    assert state["checkpoint"]["open_config_ui"] is True
+    assert state["checkpoint"]["failed_capability_group"] == "tts"
     assert "secret" not in json.dumps(payload).lower()
 
 

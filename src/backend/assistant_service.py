@@ -37,7 +37,7 @@ def build_demo_api_config() -> dict[str, Any]:
                     {
                         "model_id": "gpt-6-luna",
                         "capability_group": "assistant_chat",
-                        "roles": ["assistant_chat"],
+                        "roles": ["assistant"],
                     },
                 ],
                 "priority": 1,

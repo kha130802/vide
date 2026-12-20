@@ -20,7 +20,8 @@ def test_resume_preserves_completed_chapter_exactly():
     }
     resumed = prepare_resume(state)
     assert resumed["status"] == "generating"
-    assert resumed["resume_from"] == {"stage": "write_chapter", "chapter_index": 2}
+    assert "resume_from" not in resumed
+    assert resumed["checkpoint"]["resume_from"] == {"stage": "write_chapter", "chapter_index": 2}
     assert resumed["chapters"][0] == completed
     assert resumed["chapters"][0] is not completed
     assert should_skip_chapter(resumed["chapters"][0]) is True

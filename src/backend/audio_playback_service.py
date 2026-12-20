@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 
 _MCI_ALIAS = "vide_desktop_voice"
+_MCI_LOCK = threading.RLock()
 _MCI_OPEN = False
 _MCI_PATH = ""
 _MCI_MODE = "stopped"
@@ -43,12 +45,15 @@ def _mci_error(code: int) -> str:
 
 def _close_device() -> None:
     global _MCI_OPEN, _MCI_PATH, _MCI_MODE
-    if _MCI_OPEN:
-        _mci_send(f"stop {_MCI_ALIAS}")
-        _mci_send(f"close {_MCI_ALIAS}")
-    _MCI_OPEN = False
-    _MCI_PATH = ""
-    _MCI_MODE = "stopped"
+    with _MCI_LOCK:
+        try:
+            if _MCI_OPEN:
+                _mci_send(f"stop {_MCI_ALIAS}")
+                _mci_send(f"close {_MCI_ALIAS}")
+        finally:
+            _MCI_OPEN = False
+            _MCI_PATH = ""
+            _MCI_MODE = "stopped"
 
 
 def _validated_path(path: str | Path) -> Path:
@@ -74,108 +79,113 @@ def play_audio_file(path: str | Path) -> str:
     global _MCI_OPEN, _MCI_PATH, _MCI_MODE
     audio_path = _validated_path(path)
     canonical = str(audio_path)
-    try:
-        if _MCI_OPEN and _MCI_PATH == canonical:
-            mode = _mci_query(f"status {_MCI_ALIAS} mode")
-            if mode == "paused":
-                result = _mci_send(f"resume {_MCI_ALIAS}")
-            elif mode == "playing":
-                # A repeated Play command is treated as resume/idempotent; the
-                # UI's pause action explicitly requests pause.
-                result = 0
-            else:
-                _mci_send(f"seek {_MCI_ALIAS} to start")
-                result = _mci_send(f"play {_MCI_ALIAS}")
+    with _MCI_LOCK:
+        try:
+            if _MCI_OPEN and _MCI_PATH == canonical:
+                mode = _mci_query(f"status {_MCI_ALIAS} mode")
+                if mode == "paused":
+                    result = _mci_send(f"resume {_MCI_ALIAS}")
+                elif mode == "playing":
+                    # A repeated Play command is treated as resume/idempotent; the
+                    # UI's pause action explicitly requests pause.
+                    result = 0
+                else:
+                    _mci_send(f"seek {_MCI_ALIAS} to start")
+                    result = _mci_send(f"play {_MCI_ALIAS}")
+                if result:
+                    raise RuntimeError(_mci_error(result))
+                _MCI_MODE = "playing"
+                return canonical
+            _close_device()
+            kind = "mpegvideo" if audio_path.suffix.lower() == ".mp3" else "waveaudio"
+            result = _mci_send(f'open "{audio_path}" type {kind} alias {_MCI_ALIAS}')
             if result:
+                raise RuntimeError(_mci_error(result))
+            _MCI_OPEN, _MCI_PATH = True, canonical
+            result = _mci_send(f"play {_MCI_ALIAS}")
+            if result:
+                _close_device()
                 raise RuntimeError(_mci_error(result))
             _MCI_MODE = "playing"
             return canonical
-        _close_device()
-        kind = "mpegvideo" if audio_path.suffix.lower() == ".mp3" else "waveaudio"
-        result = _mci_send(f'open "{audio_path}" type {kind} alias {_MCI_ALIAS}')
-        if result:
-            raise RuntimeError(_mci_error(result))
-        _MCI_OPEN, _MCI_PATH = True, canonical
-        result = _mci_send(f"play {_MCI_ALIAS}")
-        if result:
+        except RuntimeError:
+            raise
+        except Exception:
             _close_device()
-            raise RuntimeError(_mci_error(result))
-        _MCI_MODE = "playing"
-        return canonical
-    except RuntimeError:
-        raise
-    except Exception:
-        _close_device()
-        raise RuntimeError("Không khởi chạy được trình phát Windows; kiểm tra codec và thiết bị âm thanh.") from None
+            raise RuntimeError("Không khởi chạy được trình phát Windows; kiểm tra codec và thiết bị âm thanh.") from None
 
 
 def pause_audio() -> str:
     """Pause current playback; return actual MCI state."""
     global _MCI_MODE
-    if not _MCI_OPEN:
-        return "stopped"
-    try:
-        mode = _mci_query(f"status {_MCI_ALIAS} mode")
-        if mode == "playing":
-            code = _mci_send(f"pause {_MCI_ALIAS}")
-            if code:
-                raise RuntimeError(_mci_error(code))
-            _MCI_MODE = "paused"
-        elif mode == "paused":
-            _MCI_MODE = "paused"
-        else:
-            _MCI_MODE = "stopped"
-        return _MCI_MODE
-    except RuntimeError:
-        raise
-    except Exception:
-        raise RuntimeError("Không tạm dừng được voice trên Windows.") from None
+    with _MCI_LOCK:
+        if not _MCI_OPEN:
+            return "stopped"
+        try:
+            mode = _mci_query(f"status {_MCI_ALIAS} mode")
+            if mode == "playing":
+                code = _mci_send(f"pause {_MCI_ALIAS}")
+                if code:
+                    raise RuntimeError(_mci_error(code))
+                _MCI_MODE = "paused"
+            elif mode == "paused":
+                _MCI_MODE = "paused"
+            else:
+                _MCI_MODE = "stopped"
+            return _MCI_MODE
+        except RuntimeError:
+            raise
+        except Exception:
+            raise RuntimeError("Không tạm dừng được voice trên Windows.") from None
 
 
 def resume_audio() -> str:
     """Resume a paused device, or report stopped when no file is active."""
     global _MCI_MODE
-    if not _MCI_OPEN:
-        return "stopped"
-    try:
-        mode = _mci_query(f"status {_MCI_ALIAS} mode")
-        if mode == "paused":
-            code = _mci_send(f"resume {_MCI_ALIAS}")
-            if code:
-                raise RuntimeError(_mci_error(code))
-            _MCI_MODE = "playing"
-        elif mode == "playing":
-            _MCI_MODE = "playing"
-        else:
-            _MCI_MODE = "stopped"
-        return _MCI_MODE
-    except RuntimeError:
-        raise
-    except Exception:
-        raise RuntimeError("Không tiếp tục phát được voice trên Windows.") from None
+    with _MCI_LOCK:
+        if not _MCI_OPEN:
+            return "stopped"
+        try:
+            mode = _mci_query(f"status {_MCI_ALIAS} mode")
+            if mode == "paused":
+                code = _mci_send(f"resume {_MCI_ALIAS}")
+                if code:
+                    raise RuntimeError(_mci_error(code))
+                _MCI_MODE = "playing"
+            elif mode == "playing":
+                _MCI_MODE = "playing"
+            else:
+                _MCI_MODE = "stopped"
+            return _MCI_MODE
+        except RuntimeError:
+            raise
+        except Exception:
+            raise RuntimeError("Không tiếp tục phát được voice trên Windows.") from None
 
 
 def stop_audio() -> str:
     """Stop and close the current MCI device; safe to call repeatedly."""
-    try:
-        _close_device()
-        return "stopped"
-    except Exception:
-        _close_device()
-        raise RuntimeError("Không dừng được voice trên Windows.") from None
+    with _MCI_LOCK:
+        try:
+            _close_device()
+            return "stopped"
+        except Exception:
+            _close_device()
+            raise RuntimeError("Không dừng được voice trên Windows.") from None
 
 
 def get_playback_state() -> str:
     """Return the current backend state, reconciling natural end-of-file."""
     global _MCI_MODE
-    if not _MCI_OPEN:
-        return "stopped"
-    try:
-        mode = _mci_query(f"status {_MCI_ALIAS} mode")
-        if mode in {"playing", "paused"}:
-            _MCI_MODE = mode
-            return mode
-        _MCI_MODE = "stopped"
-        return "stopped"
-    except Exception:
-        return _MCI_MODE
+    with _MCI_LOCK:
+        if not _MCI_OPEN:
+            return "stopped"
+        try:
+            mode = _mci_query(f"status {_MCI_ALIAS} mode")
+            if mode in {"playing", "paused"}:
+                _MCI_MODE = mode
+                return mode
+            _MCI_MODE = "stopped"
+            return "stopped"
+        except Exception:
+            return _MCI_MODE

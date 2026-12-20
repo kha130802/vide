@@ -43,15 +43,36 @@ def _accounts_path(path: str | Path | None = None) -> Path:
     return get_writable_data_dir() / "social_accounts.json"
 
 
-def load_social_accounts(path: str | Path | None = None) -> dict[str, Any]:
+def _backup_corrupt_file(target: Path) -> None:
+    if not target.is_file():
+        return
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    backup = target.with_name(f"{target.name}.corrupt.{stamp}")
     try:
-        data = json.loads(_accounts_path(path).read_text(encoding="utf-8"))
-        accounts = data.get("accounts", []) if isinstance(data, dict) else []
+        target.replace(backup)
+    except OSError:
+        pass
+
+
+def load_social_accounts(path: str | Path | None = None) -> dict[str, Any]:
+    target = _accounts_path(path)
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {"accounts": [], "current": ""}
+    except OSError:
+        return {"accounts": [], "current": ""}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("social_accounts root must be an object")
+        accounts = data.get("accounts", [])
         clean = [dict(a) for a in accounts if isinstance(a, dict) and a.get("id") and a.get("platform") in PLATFORMS]
-        current = str(data.get("current", "")) if isinstance(data, dict) else ""
+        current = str(data.get("current", ""))
         if current not in [a["id"] for a in clean]: current = clean[0]["id"] if clean else ""
         return {"accounts": clean, "current": current}
-    except (OSError, ValueError, TypeError):
+    except (json.JSONDecodeError, ValueError, TypeError):
+        _backup_corrupt_file(target)
         return {"accounts": [], "current": ""}
 
 

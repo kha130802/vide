@@ -52,6 +52,9 @@ def evaluate_guardrails(
     if status == "queued" and result.get("publish_mode") == "scheduled" and execute_scheduled:
         status = "pending_guardrails"
         result["status"] = status
+    if status == "draft" and approved:
+        status = "pending_guardrails"
+        result["status"] = status
     if status not in {"pending_guardrails", "draft"}:
         return result
     # These states require explicit human intervention; this evaluator must
@@ -108,11 +111,11 @@ def evaluate_guardrails(
     if rule.get("block_on_copyright_risk") and "copyright_risk" in flags:
         return _blocked(result, "copyright_risk")
 
-    # Contract §5.13 blocks publishing if any target chapter is incomplete.
-    if chapters is not None and any(
+    # Contract §5.13 blocks publishing if any target chapter is incomplete or empty.
+    if chapters is not None and (not chapters or any(
         chapter.get("status") != "completed" or chapter.get("word_count", 0) < 1501
         for chapter in chapters
-    ):
+    )):
         return _blocked(result, "content_policy_block")
 
     # Optional-risk signals require human review when the corresponding block

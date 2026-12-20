@@ -53,6 +53,10 @@ def get_writable_data_dir(app_name: str = "vide_desktop") -> Path:
         candidates.append(Path(tempfile.gettempdir()) / app_name)
         candidates.append(Path.cwd() / ".vide_data" / app_name)
     else:
+        candidates.append(get_source_root() / ".vide_data" / app_name)
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / app_name)
         candidates.append(Path(tempfile.gettempdir()) / app_name)
         candidates.append(Path.cwd() / ".vide_data" / app_name)
 

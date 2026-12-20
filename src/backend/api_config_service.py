@@ -5,13 +5,21 @@ import json
 import os
 import re
 import tempfile
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from src.api_config.schema import (
+    ConfigValidationError,
+    default_checkpoint_policy,
+    default_group_defaults,
+    validate_config,
+)
 from src.backend.paths import get_writable_data_dir
 
+_CONFIG_LOCK = threading.RLock()
 _SECRET_REF = re.compile(r"(?:env:[A-Z][A-Z0-9_]*|secretstore:[A-Za-z0-9._-]+)\Z")
 _OFFICIAL = {
     "Claude": {"vendor": "anthropic", "base_url": "https://api.anthropic.com/v1", "models": ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")},
@@ -157,28 +165,102 @@ def resolve_secret_ref(secret_ref: str) -> str | None:
         return None
 
 
+def _ui_meta_path(config_path: Path) -> Path:
+    return config_path.with_name(f"{config_path.stem}_ui_meta.json")
+
+
+def load_provider_ui_meta(config_path: Path | None = None) -> dict[str, Any]:
+    """Load UI-only metadata (selected model, custom model IDs) kept outside api_config.json."""
+    target = _ui_meta_path(config_path or (get_writable_data_dir() / "api_config.json"))
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "selected_models": data.get("selected_models") if isinstance(data.get("selected_models"), dict) else {},
+                "custom_models": data.get("custom_models") if isinstance(data.get("custom_models"), dict) else {},
+            }
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"selected_models": {}, "custom_models": {}}
+
+
+def _save_provider_ui_meta(
+    config_path: Path,
+    *,
+    provider_id: str | None = None,
+    selected_model_id: str | None = None,
+    vendor: str | None = None,
+    custom_model_ids: list[str] | None = None,
+) -> None:
+    meta = load_provider_ui_meta(config_path)
+    if provider_id and selected_model_id:
+        meta["selected_models"][provider_id] = selected_model_id
+    if vendor and custom_model_ids is not None:
+        meta["custom_models"][vendor] = sorted({str(m).strip() for m in custom_model_ids if str(m).strip()})
+    _atomic_write_json(_ui_meta_path(config_path), meta)
+
+
+def _strip_ui_fields_from_provider(provider: dict[str, Any]) -> tuple[dict[str, Any], str | None, list[str]]:
+    clean = dict(provider)
+    selected = clean.pop("selected_model_id", None)
+    selected_id = str(selected).strip() if isinstance(selected, str) and selected.strip() else None
+    raw_models = clean.get("models")
+    custom_ids: list[str] = []
+    if isinstance(raw_models, list):
+        clean_models: list[Any] = []
+        for item in raw_models:
+            if isinstance(item, dict):
+                copy_item = dict(item)
+                is_custom = copy_item.pop("is_custom", False) is True
+                model_id = str(copy_item.get("model_id") or "").strip()
+                if is_custom and model_id:
+                    custom_ids.append(model_id)
+                clean_models.append(copy_item)
+            else:
+                clean_models.append(item)
+        clean["models"] = clean_models
+    return clean, selected_id, custom_ids
+
+
 def save_api_selection(provider_id: str, model_id: str, models: list[dict[str, Any]], *, config_path: Path | None = None) -> bool:
     """Persist selected model and the custom catalog without replacing other providers."""
     target = config_path or (get_writable_data_dir() / "api_config.json")
-    try:
-        current = json.loads(target.read_text(encoding="utf-8"))
-        providers = current.get("providers", [])
-        provider = next((item for item in providers if item.get("provider_id") == provider_id), None)
-        if not provider:
+    with _CONFIG_LOCK:
+        try:
+            current = json.loads(target.read_text(encoding="utf-8"))
+            providers = current.get("providers", [])
+            provider = next((item for item in providers if item.get("provider_id") == provider_id), None)
+            if not provider:
+                return False
+            valid_models = [dict(item) for item in models if isinstance(item, dict) and str(item.get("model_id", "")).strip()]
+            if model_id not in [item["model_id"] for item in valid_models]:
+                return False
+            clean_provider, _old_sel, custom_ids = _strip_ui_fields_from_provider({**provider, "models": valid_models})
+            current["providers"] = [
+                _strip_ui_fields_from_provider(item)[0] if item.get("provider_id") != provider_id else clean_provider
+                for item in providers
+            ]
+            group = next(iter(clean_provider.get("capability_groups", [])), "llm")
+            defaults = default_group_defaults()
+            if isinstance(current.get("group_defaults"), dict):
+                defaults.update({k: v for k, v in current["group_defaults"].items() if k in defaults})
+            defaults[group] = {"active_provider_id": provider_id, "active_model_id": model_id}
+            current["group_defaults"] = defaults
+            if not isinstance(current.get("checkpoint_policy"), dict):
+                current["checkpoint_policy"] = default_checkpoint_policy()
+            current["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            validate_config(current)
+            _atomic_write_json(target, current)
+            _save_provider_ui_meta(
+                target,
+                provider_id=provider_id,
+                selected_model_id=model_id,
+                vendor=str(clean_provider.get("vendor") or ""),
+                custom_model_ids=custom_ids,
+            )
+            return True
+        except (OSError, ValueError, TypeError, ConfigValidationError):
             return False
-        valid_models = [dict(item) for item in models if isinstance(item, dict) and str(item.get("model_id", "")).strip()]
-        if model_id not in [item["model_id"] for item in valid_models]:
-            return False
-        provider["models"] = valid_models
-        provider["selected_model_id"] = model_id
-        group = next(iter(provider.get("capability_groups", [])), "llm")
-        defaults = current.setdefault("group_defaults", {})
-        defaults[group] = {"active_provider_id": provider_id, "active_model_id": model_id}
-        current["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-        _atomic_write_json(target, current)
-        return True
-    except (OSError, ValueError, TypeError):
-        return False
 
 
 def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
@@ -200,8 +282,10 @@ def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
 
 def save_api_provider(provider: dict[str, Any], *, config_path: Path | None = None):
     """Atomically save a provider using a safe ref, migrating pasted secrets to OS keychain."""
+    if not isinstance(provider, dict):
+        return {"ok": False, "error": "Cấu hình provider/API không hợp lệ."}
     auth = provider.get("auth")
-    if not isinstance(provider, dict) or not isinstance(auth, dict):
+    if not isinstance(auth, dict):
         return {"ok": False, "error": "Cấu hình provider/API không hợp lệ."}
     provider_id = provider.get("provider_id")
     vendor = provider.get("vendor")
@@ -235,49 +319,53 @@ def save_api_provider(provider: dict[str, Any], *, config_path: Path | None = No
         ref = safe_ref
     target = config_path or (get_writable_data_dir() / "api_config.json")
     target.parent.mkdir(parents=True, exist_ok=True)
-    current: dict[str, Any] = {}
-    if target.exists():
-        try:
-            loaded = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                current = loaded
-        except (OSError, json.JSONDecodeError):
-            return {"ok": False, "error": "Không thể đọc cấu hình API hiện có; dữ liệu cũ được giữ nguyên."}
-    providers = current.get("providers", [])
-    if not isinstance(providers, list):
-        providers = []
-    provider_id = provider.get("provider_id")
-    providers = [p for p in providers if p.get("provider_id") != provider_id]
-    safe_provider = {**provider, "auth": {**provider["auth"], "secret_ref": ref}}
-    providers.append(safe_provider)
-    defaults = current.get("group_defaults") or {group: {"active_provider_id": None, "active_model_id": None} for group in ("llm", "image_video", "tts", "assistant_chat")}
-    group = groups[0]
-    defaults.setdefault(group, {})
-    active_model_id = str(provider.get("selected_model_id") or models[0]["model_id"])
-    if active_model_id not in [item["model_id"] for item in models]:
-        active_model_id = models[0]["model_id"]
-    safe_provider["selected_model_id"] = active_model_id
-    defaults[group] = {"active_provider_id": provider_id, "active_model_id": active_model_id}
-    data = {
-        "schema_version": "1.0.0",
-        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-        "providers": providers,
-        "group_defaults": defaults,
-        "checkpoint_policy": current.get("checkpoint_policy") or {"on_http_429": True, "on_network_error": True, "on_credit_exhausted": True, "open_config_ui": True},
-    }
-    temp_name = None
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False) as stream:
-            temp_name = stream.name
-            json.dump(data, stream, ensure_ascii=False, indent=2)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp_name, target)
-    except OSError:
-        if temp_name:
+    with _CONFIG_LOCK:
+        current: dict[str, Any] = {}
+        if target.exists():
             try:
-                os.unlink(temp_name)
-            except OSError:
-                pass
-        return {"ok": False, "error": "Không lưu được cấu hình API vào thư mục dữ liệu."}
-    return {"ok": True, "path": str(target), "provider_id": provider_id, "configured": True, "secret_ref": ref}
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    current = loaded
+            except (OSError, json.JSONDecodeError):
+                return {"ok": False, "error": "Không thể đọc cấu hình API hiện có; dữ liệu cũ được giữ nguyên."}
+        providers = current.get("providers", [])
+        if not isinstance(providers, list):
+            providers = []
+        providers = [_strip_ui_fields_from_provider(p)[0] for p in providers if isinstance(p, dict) and p.get("provider_id") != provider_id]
+        raw_provider = {**provider, "auth": {**auth, "secret_ref": ref}}
+        safe_provider, requested_selected, custom_ids = _strip_ui_fields_from_provider(raw_provider)
+        providers.append(safe_provider)
+        defaults = default_group_defaults()
+        if isinstance(current.get("group_defaults"), dict):
+            defaults.update({k: v for k, v in current["group_defaults"].items() if k in defaults})
+        group = groups[0]
+        active_model_id = str(requested_selected or models[0]["model_id"])
+        if active_model_id not in [item["model_id"] for item in models]:
+            active_model_id = models[0]["model_id"]
+        defaults[group] = {"active_provider_id": provider_id, "active_model_id": active_model_id}
+        data = {
+            "schema_version": "1.0.0",
+            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "providers": providers,
+            "group_defaults": defaults,
+            "checkpoint_policy": current.get("checkpoint_policy") if isinstance(current.get("checkpoint_policy"), dict) else default_checkpoint_policy(),
+        }
+        try:
+            validate_config(data)
+        except ConfigValidationError as exc:
+            return {"ok": False, "error": f"Cấu hình API không hợp lệ theo contract: {exc}"}
+        try:
+            _atomic_write_json(target, data)
+        except OSError:
+            return {"ok": False, "error": "Không lưu được cấu hình API vào thư mục dữ liệu."}
+        try:
+            _save_provider_ui_meta(
+                target,
+                provider_id=provider_id,
+                selected_model_id=active_model_id,
+                vendor=vendor,
+                custom_model_ids=custom_ids if custom_ids else None,
+            )
+        except OSError:
+            pass
+        return {"ok": True, "path": str(target), "provider_id": provider_id, "configured": True, "secret_ref": ref}
