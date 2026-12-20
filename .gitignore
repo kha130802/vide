@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+build/
+dist/
+_MEI*/
+.vide_data/
+*pytest*/
+_unittest_temp/
+.test-tmp/
+tmp*/
+vide_desktop/
+.acl-recovery/
+acl-recovery/
+.env

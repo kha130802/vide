@@ -49,12 +49,30 @@ def analyze_psychology(brief: Any, *, character: Any = "", emotion: Any = "") ->
     return {"agent": "psychology", "title": "Sub-agent Tâm lý", "emotion": mood, "tone": tone, "pacing": pacing, "cues": cues, "guidance": " ".join(cues)}
 
 
+def analyze_summary(brief: Any, *, scene: Any = "") -> dict[str, Any]:
+    """Summarize the supplied project brief without adding new story facts."""
+    text = _clean(brief)
+    scene_text = _clean(scene, 500)
+    source = " ".join(part for part in (text, scene_text) if part)
+    if not source:
+        summary = "Chưa có nội dung dự án để tóm tắt."
+    else:
+        sentences = [part.strip() for part in source.replace("!", ".").replace("?", ".").split(".") if part.strip()]
+        summary = ". ".join(sentences[:3])
+        if summary and not summary.endswith((".", "!", "?")):
+            summary += "."
+    cue = f"Tóm tắt dự án: {summary}"
+    return {"agent": "summary", "title": "Sub-agent Tóm tắt", "summary": summary, "cues": [cue], "guidance": cue}
+
+
 def build_creative_guidance(brief: Any, *, context_enabled: bool = True, psychology_enabled: bool = True,
-                           genre: Any = "", character: Any = "", scene: Any = "", emotion: Any = "") -> dict[str, Any]:
+                           summary_enabled: bool = True, genre: Any = "", character: Any = "", scene: Any = "", emotion: Any = "") -> dict[str, Any]:
     """Run enabled agents independently and return prompt guidance without persistence."""
     agents = []
     if context_enabled:
         agents.append(analyze_context(brief, genre=genre, scene=scene))
     if psychology_enabled:
         agents.append(analyze_psychology(brief, character=character, emotion=emotion))
+    if summary_enabled:
+        agents.append(analyze_summary(brief, scene=scene))
     return {"agents": agents, "guidance": "\n".join(f"{item['title']}: {item['guidance']}" for item in agents)}

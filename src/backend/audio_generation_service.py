@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -213,9 +214,10 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
         report("tts", "failed")
         raise RuntimeError("Bước 2: không thể tạo thư mục lưu voice; kiểm tra quyền ghi hoặc dung lượng ổ đĩa.") from None
 
+    run_id = uuid.uuid4().hex
     if tts_mode == "gtts":
         report("tts", "running")
-        output = (destination / "audio_preview.mp3").resolve()
+        output = (destination / f"audio_preview_{run_id}.mp3").resolve()
         try:
             from src.backend.gtts_provider import synthesize_preview
             synthesized = synthesize_preview(text, language=str((tts_config or {}).get("language") or "vi"), output_path=output)
@@ -237,8 +239,10 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
     if tts_mode == "free":
         report("tts", "running")
         try:
-            audio, local_engine = _synthesize_free(text, request.get("voice"), output_dir=destination)
-            output = (destination / ("audio_preview.wav" if local_engine == "Windows SAPI" else "audio_preview.mp3")).resolve()
+            run_destination = destination / f"voice_{run_id}"
+            run_destination.mkdir(parents=True, exist_ok=True)
+            audio, local_engine = _synthesize_free(text, request.get("voice"), output_dir=run_destination)
+            output = (run_destination / ("audio_preview.wav" if local_engine == "Windows SAPI" else "audio_preview.mp3")).resolve()
             if not audio: raise RuntimeError("Engine TTS trả về dữ liệu voice rỗng.")
             output.write_bytes(audio)
             duration = _trim_audio_to_preview(output)
@@ -265,7 +269,7 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
         raise RuntimeError("Bước 2: URL endpoint TTS không hợp lệ.")
     tts_endpoint = _join_endpoint(tts_base, "/audio/speech")
     report("tts", "running")
-    output = (destination / "audio_preview.mp3").resolve()
+    output = (destination / f"audio_preview_{run_id}.mp3").resolve()
     try:
         if speech_call:
             audio = speech_call(text=text, token=tts_token, provider=tts_provider, voice=request.get("voice"))

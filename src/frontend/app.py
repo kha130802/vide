@@ -38,6 +38,8 @@ QUICK_REQUESTS = (
     {"label": "Kiểm tra cấu hình AI", "message": "Hãy giúp tôi kiểm tra cấu hình AI"},
 )
 SECRET_REF_RE = re.compile(r"(?:env:[A-Z][A-Z0-9_]*|secretstore:[A-Za-z0-9._-]+)\Z")
+# Tắt tạm thời các điều khiển tạo ảnh GenAI trên giao diện.
+IMAGE_AGENT_UI_ENABLED = False
 
 
 def get_writable_config_path():
@@ -82,6 +84,7 @@ class DesktopAppController:
         self.tts_progress = 0.0
         self.context_agent_enabled = True
         self.psychology_agent_enabled = True
+        self.summary_agent_enabled = True
         self.last_creative_guidance = {"agents": [], "guidance": ""}
         self.creative_brief = ""
         self.preview_state = "paused"
@@ -386,7 +389,8 @@ class DesktopAppController:
                 callback(stage, status, self.tts_progress)
         guidance = build_creative_guidance(
             request.get("creative_brief", ""), context_enabled=self.context_agent_enabled,
-            psychology_enabled=self.psychology_agent_enabled, genre=", ".join(chosen_genres),
+            psychology_enabled=self.psychology_agent_enabled, summary_enabled=self.summary_agent_enabled,
+            genre=", ".join(chosen_genres),
             character=request["character"], scene=request.get("scene", ""), emotion=request.get("emotion", ""))
         self.last_creative_guidance = guidance
         request["creative_guidance"] = guidance["guidance"]
@@ -793,10 +797,11 @@ class DesktopAppController:
         return self.assistant_open
 
     def analyze_support_agent(self, agent, brief):
-        if agent not in {"context", "psychology"}:
+        if agent not in {"context", "psychology", "summary"}:
             raise ValueError("Sub-agent không hợp lệ")
         result = build_creative_guidance(
             brief, context_enabled=agent == "context", psychology_enabled=agent == "psychology",
+            summary_enabled=agent == "summary",
             genre=", ".join(self.genres), character=self.main_character)
         self.last_creative_guidance = result
         return result["agents"][0] if result["agents"] else {"guidance": "Chưa có gợi ý."}
@@ -1030,7 +1035,7 @@ class VideDesktopApp:
         self._status_badge(head1, "Sẵn sàng", "success").pack(side="right")
         ctk.CTkLabel(
             audio_card,
-            text="Tạo truyện audio hoàn chỉnh với kịch bản AI, giọng đọc TTS và ảnh tĩnh hoặc ảnh GenAI.",
+            text="Tạo truyện audio hoàn chỉnh với kịch bản AI và giọng đọc TTS.",
             font=make_font("body"),
             text_color=self.colors["muted"],
             wraplength=280,
@@ -1302,7 +1307,6 @@ class VideDesktopApp:
             ("① Ý tưởng", "success" if self.controller.genres else "info"),
             (f"② Kịch bản · {self.controller.script_step_status}", "success" if self.controller.script_step_status == "Hoàn tất" else "error" if self.controller.script_step_status == "Thất bại" else "muted"),
             (f"③ Voice · {self.controller.tts_step_status}", "success" if self.controller.tts_step_status == "Hoàn tất" else "error" if self.controller.tts_step_status == "Thất bại" else "muted"),
-            (f"④ Clip · {self.controller.clip_status}", "success" if self.controller.generated_clip_path else "muted"),
         ]
         for label, tone in steps_info:
             self._status_badge(step_row, label, tone).pack(side="left", padx=(0, LAYOUT.pad_sm))
@@ -1339,9 +1343,11 @@ class VideDesktopApp:
         self._label(right, "Agent hỗ trợ sáng tạo · tùy chọn")
         self.context_agent_var = ctk.BooleanVar(value=self.controller.context_agent_enabled)
         self.psychology_agent_var = ctk.BooleanVar(value=self.controller.psychology_agent_enabled)
+        self.summary_agent_var = ctk.BooleanVar(value=self.controller.summary_agent_enabled)
         agent_row = ctk.CTkFrame(right, fg_color="transparent"); agent_row.pack(fill="x", padx=12)
         ctk.CTkCheckBox(agent_row, text="Bối cảnh", variable=self.context_agent_var, command=lambda: setattr(self.controller, "context_agent_enabled", bool(self.context_agent_var.get()))).pack(side="left", padx=4)
         ctk.CTkCheckBox(agent_row, text="Tâm lý", variable=self.psychology_agent_var, command=lambda: setattr(self.controller, "psychology_agent_enabled", bool(self.psychology_agent_var.get()))).pack(side="left", padx=4)
+        ctk.CTkCheckBox(agent_row, text="Tóm tắt", variable=self.summary_agent_var, command=lambda: setattr(self.controller, "summary_agent_enabled", bool(self.summary_agent_var.get()))).pack(side="left", padx=4)
         self.run_test_button = ctk.CTkButton(right, text="Chạy thử · Bước 1", command=self._run_configuration_test)
         self.run_test_button._vide_variant = "primary"
         self.run_test_button.pack(anchor="w", padx=16, pady=(6, 4))
@@ -1384,13 +1390,14 @@ class VideDesktopApp:
         self._footer(self._dashboard, self._continue); self._bubble()
 
     def _render_aux_api_setup(self, parent):
-        self._label(parent, "Setup API · hình ảnh GenAI / MXH (tuỳ chọn)")
+        self._label(parent, "Setup API · MXH (tuỳ chọn)")
         self.aux_api_status = ctk.CTkLabel(parent, text="Cấu hình được lưu riêng theo từng thành phần.", text_color=self.colors["muted"])
         self.aux_api_status.pack(anchor="w", padx=16, pady=(0, 3))
-        self.image_api_url = ctk.CTkEntry(parent, placeholder_text="URL API hình ảnh GenAI"); self.image_api_url.pack(fill="x", padx=16, pady=2)
-        self.image_api_model = ctk.CTkEntry(parent, placeholder_text="Model hình ảnh"); self.image_api_model.pack(fill="x", padx=16, pady=2)
-        self.image_api_secret = ctk.CTkEntry(parent, placeholder_text="Secret ref hình ảnh (env:... / secretstore:...)", show="•"); self.image_api_secret.pack(fill="x", padx=16, pady=2)
-        ctk.CTkButton(parent, text="Lưu API hình ảnh", command=lambda: self._save_aux_api("image")).pack(anchor="w", padx=16, pady=2)
+        if IMAGE_AGENT_UI_ENABLED:
+            self.image_api_url = ctk.CTkEntry(parent, placeholder_text="URL API hình ảnh GenAI"); self.image_api_url.pack(fill="x", padx=16, pady=2)
+            self.image_api_model = ctk.CTkEntry(parent, placeholder_text="Model hình ảnh"); self.image_api_model.pack(fill="x", padx=16, pady=2)
+            self.image_api_secret = ctk.CTkEntry(parent, placeholder_text="Secret ref hình ảnh (env:... / secretstore:...)", show="•"); self.image_api_secret.pack(fill="x", padx=16, pady=2)
+            ctk.CTkButton(parent, text="Lưu API hình ảnh", command=lambda: self._save_aux_api("image")).pack(anchor="w", padx=16, pady=2)
         self.social_api_url = ctk.CTkEntry(parent, placeholder_text="URL API MXH / đăng bài (tuỳ chọn)"); self.social_api_url.pack(fill="x", padx=16, pady=2)
         self.social_api_model = ctk.CTkEntry(parent, placeholder_text="Model / phiên bản API MXH"); self.social_api_model.pack(fill="x", padx=16, pady=2)
         self.social_api_secret = ctk.CTkEntry(parent, placeholder_text="Secret ref MXH (env:... / secretstore:...)", show="•"); self.social_api_secret.pack(fill="x", padx=16, pady=2)
@@ -1698,6 +1705,8 @@ class VideDesktopApp:
             self.controller.context_agent_enabled = bool(self.context_agent_var.get())
         if hasattr(self, "psychology_agent_var"):
             self.controller.psychology_agent_enabled = bool(self.psychology_agent_var.get())
+        if hasattr(self, "summary_agent_var"):
+            self.controller.summary_agent_enabled = bool(self.summary_agent_var.get())
         if getattr(self, "tts_mode", None) is not None:
             selected_tts_mode = self.tts_mode.get()
             self.controller.tts_mode = "gtts" if selected_tts_mode == "gTTS (qua Internet)" else "free" if selected_tts_mode == "TTS free (cục bộ)" else "custom" if selected_tts_mode == "Endpoint riêng /audio/speech" else "default"
@@ -1902,19 +1911,23 @@ class VideDesktopApp:
         self.social_content_entry = ctk.CTkTextbox(form, height=130, wrap="word"); self.social_content_entry.pack(fill="both", expand=True, pady=(2, 6))
         if self.controller.social_content: self.social_content_entry.insert("1.0", self.controller.social_content)
 
-        ctk.CTkLabel(media, text="Nguồn hình ảnh", font=make_font("subheading"), text_color=self.colors["text"]).pack(anchor="w", pady=(0, 4))
-        self.image_mode_var = ctk.StringVar(value=self.controller.image_mode)
-        ctk.CTkSegmentedButton(media, values=list(IMAGE_MODES), variable=self.image_mode_var, command=self._image_mode_changed).pack(fill="x", pady=(2, 6))
-        image_row = ctk.CTkFrame(media, fg_color="transparent"); image_row.pack(fill="x", pady=(0, 6))
-        self.static_image_label = ctk.CTkLabel(image_row, text=self.controller.static_image_path or "Ảnh nền mặc định sẽ được tạo nếu chưa chọn file.", text_color=self.colors["muted"], wraplength=320, justify="left")
-        self.static_image_label.pack(side="left", fill="x", expand=True, anchor="w")
-        self._button(image_row, "Chọn ảnh tĩnh…", self._choose_static_image, "secondary").pack(side="right", padx=(6, 0))
-        ctk.CTkLabel(media, text="Phần xem video để kiểm tra · clip cuối cùng", font=make_font("subheading"), text_color=self.colors["text"]).pack(anchor="w", pady=(6, 2))
-        self.clip_info_label = ctk.CTkLabel(media, text=self._clip_display_text(), text_color=self.colors["muted"], anchor="w", justify="left", wraplength=420)
-        self.clip_info_label.pack(fill="x", pady=(2, 4))
-        clip_actions = ctk.CTkFrame(media, fg_color="transparent"); clip_actions.pack(fill="x", pady=(0, 6))
-        self._button(clip_actions, command=self._build_clip, variant="secondary", text="Dựng / Làm mới clip").pack(side="left", padx=(0, 6))
-        self._button(clip_actions, command=self._open_clip, variant="ghost", text="Xem / Mở clip").pack(side="left")
+        if IMAGE_AGENT_UI_ENABLED:
+            ctk.CTkLabel(media, text="Nguồn hình ảnh", font=make_font("subheading"), text_color=self.colors["text"]).pack(anchor="w", pady=(0, 4))
+            self.image_mode_var = ctk.StringVar(value=self.controller.image_mode)
+            ctk.CTkSegmentedButton(media, values=list(IMAGE_MODES), variable=self.image_mode_var, command=self._image_mode_changed).pack(fill="x", pady=(2, 6))
+            image_row = ctk.CTkFrame(media, fg_color="transparent"); image_row.pack(fill="x", pady=(0, 6))
+            self.static_image_label = ctk.CTkLabel(image_row, text=self.controller.static_image_path or "Ảnh nền mặc định sẽ được tạo nếu chưa chọn file.", text_color=self.colors["muted"], wraplength=320, justify="left")
+            self.static_image_label.pack(side="left", fill="x", expand=True, anchor="w")
+            self._button(image_row, "Chọn ảnh tĩnh…", self._choose_static_image, "secondary").pack(side="right", padx=(6, 0))
+        if IMAGE_AGENT_UI_ENABLED:
+            ctk.CTkLabel(media, text="Phần xem video để kiểm tra · clip cuối cùng", font=make_font("subheading"), text_color=self.colors["text"]).pack(anchor="w", pady=(6, 2))
+            self.clip_info_label = ctk.CTkLabel(media, text=self._clip_display_text(), text_color=self.colors["muted"], anchor="w", justify="left", wraplength=420)
+            self.clip_info_label.pack(fill="x", pady=(2, 4))
+            clip_actions = ctk.CTkFrame(media, fg_color="transparent"); clip_actions.pack(fill="x", pady=(0, 6))
+            self._button(clip_actions, command=self._build_clip, variant="secondary", text="Dựng / Làm mới clip").pack(side="left", padx=(0, 6))
+            self._button(clip_actions, command=self._open_clip, variant="ghost", text="Xem / Mở clip").pack(side="left")
+        else:
+            ctk.CTkLabel(media, text="Chức năng hình ảnh và dựng clip đang tạm ẩn.", font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", pady=(6, 2))
         linked = "Kịch bản: có" if self.controller.generated_script_text else "Kịch bản: chưa có"
         linked += " · Voice: có" if self.controller.voice_output_path else " · Voice: chưa có"
         ctk.CTkLabel(media, text=linked, font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", pady=(0, 4))

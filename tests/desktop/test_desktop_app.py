@@ -716,6 +716,7 @@ def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
     controller.api_config_path = tmp_path / "api.json"
     controller.api_config_path.write_text(json.dumps({"providers": [{"provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "openai", "source_type": "official", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []}]}), encoding="utf-8")
     controller.official_configured = True
+    controller.tts_mode = "default"
     calls = {}
     def fake_generator(config, request, *, tts_config=None, stage_callback=None, output_dir=None):
         calls["config"] = config; calls["request"] = request; calls["tts_config"] = tts_config
@@ -974,11 +975,18 @@ def test_creative_support_agents_are_optional_stateless_and_useful():
     mind = analyze_psychology("Lan sợ hãi khi nghe tiếng động", character="Lan")
     assert mind["agent"] == "psychology" and "sợ hãi" in mind["emotion"]
     assert mind["pacing"]
-    only_context = build_creative_guidance("Cảnh đêm trong rừng", context_enabled=True, psychology_enabled=False)
+    only_context = build_creative_guidance("Cảnh đêm trong rừng", context_enabled=True, psychology_enabled=False,
+                                           summary_enabled=False)
     assert [agent["agent"] for agent in only_context["agents"]] == ["context"]
     assert "psychology" not in only_context["guidance"]
     both = build_creative_guidance("Lan mừng khi trở về", character="Lan")
-    assert [agent["agent"] for agent in both["agents"]] == ["context", "psychology"]
+    assert [agent["agent"] for agent in both["agents"]] == ["context", "psychology", "summary"]
+    summary = next(agent for agent in both["agents"] if agent["agent"] == "summary")
+    assert summary["title"] == "Sub-agent Tóm tắt"
+    assert "Lan mừng khi trở về" in summary["summary"]
+    only_summary = build_creative_guidance("Lan rời đảo lúc bình minh", context_enabled=False,
+                                           psychology_enabled=False, summary_enabled=True)
+    assert [agent["agent"] for agent in only_summary["agents"]] == ["summary"]
 
 
 def test_generation_injects_optional_agent_guidance_and_tts_progress(tmp_path):
@@ -1168,6 +1176,51 @@ def test_social_post_ui_exposes_platform_editor_preview_and_explicit_actions():
         assert token in channel
     assert "def _social_check" in channel and "def _social_publish" in channel
     assert "upload" not in channel.lower()
+
+
+def test_second_script_and_voice_export_use_latest_content_and_distinct_playback_path(tmp_path):
+    controller = DesktopAppController()
+    controller.api_config_path = tmp_path / "api.json"
+    controller.api_config_path.write_text(json.dumps({"providers": [{"provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "anthropic", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []}]}), encoding="utf-8")
+    controller.last_tts_config = {"provider": {"vendor": "openai"}, "model": "tts-1", "mode": "default", "language": "vi"}
+    seen_scripts = []
+
+    for index, script in enumerate(("Kịch bản đầu", "Kịch bản mới"), start=1):
+        controller.generated_script_text = script
+        controller.last_generation_request = {"voice": "Nữ", "marker": index}
+        target = tmp_path / f"voice-{index}.mp3"
+        target.write_bytes(f"audio-{index}".encode())
+
+        def fake_voice(_config, request, *, tts_config=None, stage_callback=None, output_dir=None):
+            seen_scripts.append(request["script_text"])
+            return {"ok": True, "audio_path": str(target), "duration_seconds": 30}
+
+        result = controller.export_voice(service=fake_voice)
+        assert result["audio_path"] == str(target.resolve())
+        controller.voice_output_path = result["audio_path"]
+
+    assert seen_scripts == ["Kịch bản đầu", "Kịch bản mới"]
+    assert controller.voice_output_path == str((tmp_path / "voice-2.mp3").resolve())
+
+
+def test_playback_switches_to_second_voice_file(monkeypatch, tmp_path):
+    from src.backend import audio_playback_service as playback
+    first, second = tmp_path / "first.mp3", tmp_path / "second.mp3"
+    first.write_bytes(b"first audio")
+    second.write_bytes(b"second audio")
+    playback._MCI_OPEN = False; playback._MCI_PATH = ""; playback._MCI_MODE = "stopped"
+    commands = []
+    monkeypatch.setattr(playback, "_mci_send", lambda command: commands.append(command) or 0)
+    monkeypatch.setattr(playback, "_mci_query", lambda _command: "playing")
+
+    playback.play_audio_file(first)
+    playback.play_audio_file(second)
+
+    assert any(command.startswith("close ") for command in commands)
+    opens = [command for command in commands if command.startswith("open ")]
+    assert len(opens) == 2
+    assert str(second.resolve()) in opens[-1]
+    playback.stop_audio()
 
 
 def test_backend_playback_controls_repeat_without_reopening_same_file(monkeypatch, tmp_path):

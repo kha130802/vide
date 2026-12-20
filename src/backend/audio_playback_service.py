@@ -96,7 +96,12 @@ def play_audio_file(path: str | Path) -> str:
                     raise RuntimeError(_mci_error(result))
                 _MCI_MODE = "playing"
                 return canonical
-            _close_device()
+            # Always close/reset the previous alias before binding a new path.
+            # The RLock keeps this sequence atomic against pause/resume/stop calls.
+            try:
+                _close_device()
+            finally:
+                _MCI_OPEN, _MCI_PATH, _MCI_MODE = False, "", "stopped"
             kind = "mpegvideo" if audio_path.suffix.lower() == ".mp3" else "waveaudio"
             result = _mci_send(f'open "{audio_path}" type {kind} alias {_MCI_ALIAS}')
             if result:
