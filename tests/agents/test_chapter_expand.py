@@ -77,6 +77,28 @@ def test_1501_completes_without_expand():
     assert result["expand_attempts"] == 0
 
 
+def test_expand_api_failure_is_reported_as_expansion_error_not_short_chapter():
+    item = chapter(body_with_words(139))
+
+    def fail_api(_previous, _bible, _attempt):
+        raise RuntimeError("provider timeout containing secret must not leak")
+
+    with pytest.raises(RuntimeError, match="timeout") as exc:
+        expand_chapter(item, {}, fail_api)
+    assert item["status"] == "failed"
+    assert item["expand_attempts"] == 1
+    assert "secret" not in str(exc.value)
+    assert "need at least" not in str(exc.value).lower()
+
+
+def test_expansion_rules_ask_for_subplots_dialogue_and_concrete_details():
+    from src.agents.writer.expand import EXPANSION_PROMPT_RULES
+    assert "diễn biến phụ" in EXPANSION_PROMPT_RULES
+    assert "thoại có mục đích" in EXPANSION_PROMPT_RULES
+    assert "chi tiết cụ thể" in EXPANSION_PROMPT_RULES
+    assert "1501" in EXPANSION_PROMPT_RULES
+
+
 def test_three_failed_expands_mark_failed_short_and_stop_pipeline():
     project = {"status": "generating", "chapters": [], "checkpoint": {}}
     attempted = []
@@ -110,6 +132,23 @@ def test_three_failed_expands_mark_failed_short_and_stop_pipeline():
     assert project["status"] == "failed"
     assert memory_updates == []
     assert len(project["chapters"]) == 1
+
+
+def test_writer_pipeline_preserves_expand_api_failure_reason_and_state():
+    project = {"status": "generating", "chapters": [], "checkpoint": {}}
+
+    def writer(_index, _outline, _bible):
+        return body_with_words(139)
+
+    def expander(_previous, _bible, _attempt):
+        raise RuntimeError("provider timeout with secret=do-not-copy")
+
+    with pytest.raises(ChapterGenerationError, match="timeout") as exc:
+        generate_chapter(project, {"topic": "story"}, 1, {}, writer, expander)
+    assert "do-not-copy" not in str(exc.value)
+    assert project["chapters"][0]["status"] == "failed"
+    assert project["checkpoint"]["reason_code"] == "chapter_too_short"
+    assert project["status"] == "failed"
 
 
 def test_writer_and_expander_receive_shared_rules_without_state_contract_changes():

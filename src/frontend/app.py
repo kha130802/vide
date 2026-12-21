@@ -68,6 +68,7 @@ class DesktopAppController:
         self.official_configured = False
         self.gateway_url = ""
         self.gateway_model = ""
+        self.gateway_protocol = "openai_chat_completions"
         self.gateway_secret_ref = ""
         self.gateway_configured = False
         self.voice_gender = "Nữ"
@@ -146,6 +147,7 @@ class DesktopAppController:
             ui_meta = load_provider_ui_meta(config_file)
             selected_models = ui_meta.get("selected_models", {})
             custom_by_vendor = ui_meta.get("custom_models", {})
+            llm_protocols = ui_meta.get("llm_protocols", {})
             defaults = configured.get("group_defaults", {}) if isinstance(configured.get("group_defaults"), dict) else {}
             llm_default = defaults.get("llm", {}) if isinstance(defaults.get("llm"), dict) else {}
             for provider in configured.get("providers", []):
@@ -158,6 +160,7 @@ class DesktopAppController:
                     self.gateway_account_name = self.account_name if pid != "third_party_gateway" else "Default"
                     self.gateway_secret_ref = provider.get("auth", {}).get("secret_ref", "")
                     self.gateway_url = provider.get("base_url", "")
+                    self.gateway_protocol = llm_protocols.get(pid, "anthropic_messages" if str(self.gateway_url).rstrip("/").lower().endswith("/messages") else "openai_chat_completions")
                     models = provider.get("models", [])
                     self.gateway_model = str(persisted_sel or (models[0].get("model_id", "") if models else ""))
                 elif pid.startswith("official_"):
@@ -274,6 +277,7 @@ class DesktopAppController:
         ui_meta = load_provider_ui_meta(config_file)
         selected_models = ui_meta.get("selected_models", {})
         custom_by_vendor = ui_meta.get("custom_models", {})
+        llm_protocols = ui_meta.get("llm_protocols", {})
         defaults = configured.get("group_defaults", {}) if isinstance(configured.get("group_defaults"), dict) else {}
         llm_default = defaults.get("llm", {}) if isinstance(defaults.get("llm"), dict) else {}
         for provider in configured.get("providers", []):
@@ -285,6 +289,7 @@ class DesktopAppController:
                 self.gateway_provider_id = pid
                 self.gateway_secret_ref = provider.get("auth", {}).get("secret_ref", "")
                 self.gateway_url = provider.get("base_url", "")
+                self.gateway_protocol = llm_protocols.get(pid, "anthropic_messages" if str(self.gateway_url).rstrip("/").lower().endswith("/messages") else "openai_chat_completions")
                 models = provider.get("models", [])
                 self.gateway_model = str(persisted_sel or (models[0].get("model_id", "") if models else ""))
             elif pid.startswith("official_"):
@@ -344,9 +349,14 @@ class DesktopAppController:
             saved = json.loads(config_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
             raise RuntimeError("Không tìm thấy cấu hình API đã lưu; lưu account và API trước khi chạy thử.") from None
-        provider = next((item for item in saved.get("providers", []) if item.get("provider_id") == provider_id), None)
+        provider = next((dict(item) for item in saved.get("providers", []) if item.get("provider_id") == provider_id), None)
         if provider is None:
             raise RuntimeError("Bước 1: không tìm thấy provider LLM cho account đang chọn. Lưu API trước khi chạy thử.")
+        from src.backend.api_config_service import get_llm_protocol
+        provider["llm_protocol"] = get_llm_protocol(provider_id, config_path=config_path) or (
+            "anthropic_messages" if str(provider.get("base_url", "")).rstrip("/").lower().endswith("/messages")
+            else "openai_chat_completions"
+        )
         tts_provider = next((item for item in saved.get("providers", []) if item.get("provider_id") == self.tts_provider_id and "tts" in item.get("capability_groups", [])), None) if self.tts_provider_id else None
         if tts_provider is None:
             tts_provider = next((item for item in saved.get("providers", []) if item.get("vendor") == "openai" or item.get("source_type") == "third_party_gateway"), None)
@@ -715,11 +725,15 @@ class DesktopAppController:
             self.model_type = "official" if section == "official" else "third_party_gateway"
         return self.api_section
 
-    def set_model(self, model_type, *, url="", model="", secret_ref=""):
+    def set_model(self, model_type, *, url="", model="", secret_ref="", protocol=None):
         if model_type not in {"official", "third_party_gateway"}: raise ValueError("Loại API không hợp lệ")
         self.model_type = model_type
         self.gateway_url = url.strip()
         self.gateway_model = model.strip()
+        if self.gateway_url.rstrip("/").lower().endswith("/messages"):
+            self.gateway_protocol = "anthropic_messages"
+        elif protocol in {"openai_chat_completions", "anthropic_messages"}:
+            self.gateway_protocol = protocol
         # Keep the entered value only in process memory until backend migrates
         # pasted credentials into the OS credential store.
         self.gateway_secret_ref = secret_ref.strip()
@@ -786,6 +800,7 @@ class DesktopAppController:
         self.gateway_url = normalized_url
         if not self.gateway_model.strip() or not self.gateway_secret_ref.strip():
             return {"ok": False, "error": "Cần URL, model và secret_ref hợp lệ; không nhập API key thô."}
+        config_file = config_path or self.api_config_path
         result = save_api_provider({
             "provider_id": getattr(self, "gateway_provider_id", "third_party_gateway"), "display_name": f"Gateway · {self.gateway_account_name}",
             "vendor": "custom_gateway", "source_type": "third_party_gateway", "base_url": self.gateway_url,
@@ -793,8 +808,11 @@ class DesktopAppController:
             "models": [{"model_id": self.gateway_model, "capability_group": "llm", "roles": ["writer", "memory_summary", "orchestrator"]}],
             "selected_model_id": self.gateway_model,
             "priority": 2, "enabled": True,
-        }, config_path=config_path or self.api_config_path)
+        }, config_path=config_file)
         if result.get("ok"):
+            from src.backend.api_config_service import save_llm_protocol
+            self.gateway_protocol = "anthropic_messages" if self.gateway_url.rstrip("/").lower().endswith("/messages") else self.gateway_protocol
+            save_llm_protocol(result["provider_id"], self.gateway_protocol, config_path=config_file)
             self.gateway_secret_ref = result.get("secret_ref", self.gateway_secret_ref)
             self.gateway_configured = True
         return result
@@ -1487,6 +1505,9 @@ class VideDesktopApp:
         self.gateway_account_menu.pack(side="left")
         self.url = ctk.CTkEntry(self.gateway, placeholder_text="URL API (https://…)"); self.url.pack(fill="x", padx=8, pady=(2, 4))
         if self.controller.gateway_url: self.url.insert(0, self.controller.gateway_url)
+        self.protocol_var = ctk.StringVar(value="Messages API (/messages)" if self.controller.gateway_protocol == "anthropic_messages" else "OpenAI Chat Completions")
+        ctk.CTkOptionMenu(self.gateway, values=["OpenAI Chat Completions", "Messages API (/messages)"], variable=self.protocol_var,
+                          command=self._gateway_protocol_changed).pack(fill="x", padx=8, pady=4)
         self.model_name = ctk.CTkEntry(self.gateway, placeholder_text="Model"); self.model_name.pack(fill="x", padx=8, pady=4)
         if self.controller.gateway_model: self.model_name.insert(0, self.controller.gateway_model)
         self.secret_ref = ctk.CTkEntry(self.gateway, placeholder_text="Dán API key hoặc nhập secret_ref", show="•"); self.secret_ref.pack(fill="x", padx=8, pady=4)
@@ -1560,6 +1581,12 @@ class VideDesktopApp:
             self.tts_status.configure(text="Đã lưu nguồn TTS an toàn; secret không hiển thị.", text_color="#36a269")
         else:
             self.tts_status.configure(text=result.get("error", "Không lưu được cấu hình TTS."), text_color="#d34b52")
+
+    def _gateway_protocol_changed(self, value):
+        self.controller.gateway_protocol = (
+            "anthropic_messages" if value == "Messages API (/messages)" else "openai_chat_completions"
+        )
+        return self.controller.gateway_protocol
 
     def _gateway_account_changed(self, value):
         if value == "+ Account mới...":
@@ -1658,7 +1685,8 @@ class VideDesktopApp:
     def _save_gateway(self):
         from tkinter import messagebox
         if self.controller.gateway_configured and not messagebox.askyesno("Ghi đè cấu hình", "Thay thế gateway đã lưu?", parent=self.root): return False
-        self.controller.set_model("third_party_gateway", url=self.url.get(), model=self.model_name.get(), secret_ref=self.secret_ref.get())
+        self.controller.set_model("third_party_gateway", url=self.url.get(), model=self.model_name.get(), secret_ref=self.secret_ref.get(),
+                                  protocol="anthropic_messages" if self.protocol_var.get() == "Messages API (/messages)" else "openai_chat_completions")
         result = self.controller.save_gateway_api()
         if result.get("ok"):
             self.secret_ref.delete(0, "end")

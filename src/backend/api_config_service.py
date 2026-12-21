@@ -26,6 +26,7 @@ _OFFICIAL = {
     "Gemini": {"vendor": "google", "base_url": "https://generativelanguage.googleapis.com/v1beta", "models": ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite")},
     "GPT": {"vendor": "openai", "base_url": "https://api.openai.com/v1", "models": ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")},
 }
+LLM_PROTOCOLS = ("openai_chat_completions", "anthropic_messages")
 
 # IDs known to be obsolete or non-canonical in previous desktop releases.
 # They are stripped when importing persisted provider metadata; users can still
@@ -178,10 +179,11 @@ def load_provider_ui_meta(config_path: Path | None = None) -> dict[str, Any]:
             return {
                 "selected_models": data.get("selected_models") if isinstance(data.get("selected_models"), dict) else {},
                 "custom_models": data.get("custom_models") if isinstance(data.get("custom_models"), dict) else {},
+                "llm_protocols": data.get("llm_protocols") if isinstance(data.get("llm_protocols"), dict) else {},
             }
     except (OSError, ValueError, TypeError):
         pass
-    return {"selected_models": {}, "custom_models": {}}
+    return {"selected_models": {}, "custom_models": {}, "llm_protocols": {}}
 
 
 def _save_provider_ui_meta(
@@ -191,12 +193,17 @@ def _save_provider_ui_meta(
     selected_model_id: str | None = None,
     vendor: str | None = None,
     custom_model_ids: list[str] | None = None,
+    llm_protocol: str | None = None,
 ) -> None:
     meta = load_provider_ui_meta(config_path)
     if provider_id and selected_model_id:
         meta["selected_models"][provider_id] = selected_model_id
     if vendor and custom_model_ids is not None:
         meta["custom_models"][vendor] = sorted({str(m).strip() for m in custom_model_ids if str(m).strip()})
+    if provider_id and llm_protocol in LLM_PROTOCOLS:
+        meta["llm_protocols"][provider_id] = llm_protocol
+    elif provider_id:
+        meta["llm_protocols"].pop(provider_id, None)
     _atomic_write_json(_ui_meta_path(config_path), meta)
 
 
@@ -261,6 +268,29 @@ def save_api_selection(provider_id: str, model_id: str, models: list[dict[str, A
             return True
         except (OSError, ValueError, TypeError, ConfigValidationError):
             return False
+
+
+def save_llm_protocol(provider_id: str, protocol: str, *, config_path: Path | None = None) -> bool:
+    """Persist provider protocol in UI metadata, outside the api_config contract."""
+    if not provider_id or protocol not in LLM_PROTOCOLS:
+        return False
+    target = config_path or (get_writable_data_dir() / "api_config.json")
+    with _CONFIG_LOCK:
+        meta = load_provider_ui_meta(target)
+        meta["llm_protocols"][provider_id] = protocol
+        try:
+            _atomic_write_json(_ui_meta_path(target), meta)
+            return True
+        except OSError:
+            return False
+
+
+def get_llm_protocol(provider_id: str, *, config_path: Path | None = None) -> str | None:
+    """Return a saved provider protocol, if one was selected in the UI."""
+    protocol = load_provider_ui_meta(config_path or (get_writable_data_dir() / "api_config.json"))[
+        "llm_protocols"
+    ].get(provider_id)
+    return protocol if protocol in LLM_PROTOCOLS else None
 
 
 def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:

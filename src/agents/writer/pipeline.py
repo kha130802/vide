@@ -81,15 +81,27 @@ def generate_chapter(
     chapter.update(body=body, word_count=count_words(body), status="writing", expand_attempts=0)
     if existing is None:
         chapters.append(chapter)
-    expand_chapter(chapter, bible_snapshot, expander)
+    try:
+        expand_chapter(chapter, bible_snapshot, expander, prompt_rules=expander_rules)
+    except Exception as exc:
+        project_state.setdefault("checkpoint", {})["reason_code"] = "chapter_too_short"
+        project_state["status"] = "failed"
+        if state_path is not None:
+            atomic_write_project_state(state_path, project_state)
+        chapter["status"] = "failed"
+        raise ChapterGenerationError(f"chapter expansion failed: {exc}") from exc
     if chapter["status"] == "failed_short":
         project_state.setdefault("checkpoint", {})["reason_code"] = "chapter_too_short"
         project_state["status"] = "failed"
         if state_path is not None:
             atomic_write_project_state(state_path, project_state)
-        raise ChapterGenerationError("chapter_too_short")
+        raise ChapterGenerationError(
+            "chapter_too_short: " + str(chapter.get("failure_reason") or "minimum word count not reached")
+        )
     if chapter["word_count"] < MIN_CHAPTER_WORD_COUNT:
-        raise ChapterGenerationError("chapter_too_short")
+        raise ChapterGenerationError(
+            f"chapter_too_short: {chapter['word_count']} words after {chapter.get('expand_attempts', 0)} attempts"
+        )
     # Order: review the final expanded draft first, then create the chapter summary.
     reviewed = deepcopy(chapter)
     if consistency_review is not None:

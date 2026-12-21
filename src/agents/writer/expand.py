@@ -10,7 +10,7 @@ from ...backend.creative_support_service import ANTI_SLOP_RULES, CRAFT_RULES, VO
 EXPAND_ATTEMPTS_MAX = 3
 
 EXPANSION_PROMPT_RULES = f"""MỞ RỘNG CHƯƠNG — GIỮ MẠCH VÀ TĂNG DIỄN BIẾN
-Mở rộng bằng diễn biến phụ có căn cứ, thoại có mục đích, phát hiện hoặc chi tiết cụ thể mới. Không chèn thêm tính từ cảm giác để lấp độ dài; không nhắc lại, diễn đạt lại hay kéo dài câu/ý đã có. Giữ nguyên canon, ngôi kể và giọng văn của bản nháp; chỉ trả nội dung chương.
+Mở rộng bản nháp thành toàn bộ chương hoàn chỉnh, tối thiểu {MIN_CHAPTER_WORD_COUNT} từ theo cách đếm khoảng trắng. Nếu bản hiện tại còn ngắn, phải thêm diễn biến phụ có căn cứ, thoại có mục đích, phát hiện và chi tiết cụ thể mới; ưu tiên thêm hành động, lời thoại và hệ quả rõ ràng. Không chèn thêm tính từ cảm giác để lấp độ dài; không nhắc lại, diễn đạt lại hay kéo dài câu/ý đã có. Giữ nguyên canon, ngôi kể và giọng văn của bản nháp; chỉ trả toàn bộ nội dung chương.
 
 {CRAFT_RULES}
 
@@ -22,6 +22,26 @@ MẪU NHỊP VĂN (tham khảo nhịp, không sao chép câu chữ):
 
 class ExpansionRejectedError(ValueError):
     """Expansion did not add meaningful, non-repeated content."""
+
+
+def _safe_failure_reason(exc: Exception, attempt: int) -> str:
+    """Describe provider failures without copying potentially sensitive error text."""
+    status = next((getattr(exc, field, None) for field in ("status_code", "status", "code")
+                   if isinstance(getattr(exc, field, None), int)), None)
+    name = type(exc).__name__
+    lowered = name.lower()
+    detail = str(exc).lower()
+    if name == "_SafeAPIError":
+        cause = str(exc)
+    elif status is not None:
+        cause = f"HTTP {status}"
+    elif "timeout" in lowered or "timeout" in detail or "timed out" in detail:
+        cause = "timeout"
+    elif any(marker in lowered for marker in ("api", "http", "connection", "network")):
+        cause = "lỗi API/kết nối ({name})"
+    else:
+        cause = f"lỗi {name}"
+    return f"Lượt mở rộng {attempt} thất bại: {cause}. Kiểm tra API, quyền truy cập và kết nối."
 
 
 def _sentences(text: str) -> list[str]:
@@ -66,12 +86,21 @@ def expand_chapter(
     attempts = chapter.get("expand_attempts", 0)
     if isinstance(attempts, bool) or not isinstance(attempts, int) or not 0 <= attempts <= EXPAND_ATTEMPTS_MAX:
         raise ValueError("expand_attempts must be an integer from 0 to 3")
-    while count <= CHAPTER_WORD_FAIL_THRESHOLD and attempts < EXPAND_ATTEMPTS_MAX:
+    while count < MIN_CHAPTER_WORD_COUNT and attempts < EXPAND_ATTEMPTS_MAX:
         attempts += 1
         expansion_context = dict(story_bible)
         expansion_context["_expansion_prompt_rules"] = prompt_rules
-        candidate = expander(body, expansion_context, attempts)
-        _validate_expansion(body, candidate)
+        expansion_context["_expansion_target_words"] = MIN_CHAPTER_WORD_COUNT
+        expansion_context["_expansion_current_words"] = count
+        try:
+            candidate = expander(body, expansion_context, attempts)
+            _validate_expansion(body, candidate)
+        except Exception as exc:
+            failure_reason = _safe_failure_reason(exc, attempts)
+            chapter.update(body=body, word_count=count, status="failed", expand_attempts=attempts)
+            if isinstance(exc, ExpansionRejectedError):
+                raise
+            raise RuntimeError(failure_reason) from exc
         body = candidate
         count = count_words(body)
         chapter.update(body=body, word_count=count, status="expanding", expand_attempts=attempts)
