@@ -287,9 +287,10 @@ def test_gemini_and_gateway_generation_use_normalized_endpoint_urls(monkeypatch,
     calls = []
     def fake_request(url, payload, token, **kwargs):
         calls.append((url, payload, kwargs))
+        long_chapter = " ".join(["Gemini"] + [f"word{i}" for i in range(1500)])
         if "/models/" in url:
-            return {"candidates": [{"content": {"parts": [{"text": "Gemini sample"}]}}]}
-        return {"choices": [{"message": {"content": "Gateway sample"}}]}
+            return {"candidates": [{"content": {"parts": [{"text": long_chapter}]}}]}
+        return {"choices": [{"message": {"content": long_chapter}}]}
     monkeypatch.setattr(audio_generation_service, "_request_json", fake_request)
     gemini = audio_generation_service.generate_audio_preview(
         {"provider": {"vendor": "google", "base_url": "https://generativelanguage.googleapis.com/v1beta/models/", "auth": {"secret_ref": "env:UNIT_TEST"}}, "model": "models/models/gemini-4-hydrogen"},
@@ -297,11 +298,20 @@ def test_gemini_and_gateway_generation_use_normalized_endpoint_urls(monkeypatch,
     gateway = audio_generation_service.generate_audio_preview(
         {"provider": {"vendor": "custom_gateway", "source_type": "third_party_gateway", "base_url": "https://gateway.example/v1/v1/chat/completions", "auth": {"secret_ref": "env:UNIT_TEST"}}, "model": "custom-model"},
         {}, tts_config={"mode": "gtts"}, output_dir=tmp_path)
-    assert gemini["text"] == "Gemini sample"
-    assert gateway["text"] == "Gateway sample"
+    expected_chapter = " ".join(["Gemini"] + [f"word{i}" for i in range(1500)])
+    assert gemini["text"] == expected_chapter
+    assert gateway["text"] == expected_chapter
     assert calls[0][0] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
     assert calls[1][0] == "https://gateway.example/v1/chat/completions"
     assert calls[1][1]["model"] == "custom-model"
+    assert calls[0][1]["generationConfig"]["maxOutputTokens"] >= 6000
+    assert "CHƯƠNG 1" in calls[0][1]["contents"][0]["parts"][0]["text"]
+    generation_prompt = calls[0][1]["contents"][0]["parts"][0]["text"]
+    assert "CRAFT" in generation_prompt and "ANTI-SLOP" in generation_prompt
+    assert "MẪU NHỊP VĂN" in generation_prompt and "VOICE_SAMPLE" not in generation_prompt
+    assert calls[1][1]["max_tokens"] >= 6000
+    assert "CHƯƠNG 1" in calls[1][1]["messages"][1]["content"]
+    assert len(gateway["text"].split()) == 1501
 
 
 def test_gemini_404_diagnostic_contains_safe_model_and_endpoint(monkeypatch):
@@ -967,7 +977,10 @@ def test_render_model_picker_initializes_model_type_var_and_expands_on_click(mon
 
 
 def test_creative_support_agents_are_optional_stateless_and_useful():
-    from src.backend.creative_support_service import analyze_context, analyze_psychology, build_creative_guidance
+    from src.backend.creative_support_service import (
+        ANTI_SLOP_RULES, CRAFT_RULES, VOICE_SAMPLE, analyze_consistency_review,
+        analyze_context, analyze_outline_pacing, analyze_psychology, build_creative_guidance,
+    )
     context = analyze_context("Bình minh trên đảo, Lan tìm bản đồ", genre="Phiêu lưu")
     assert context["agent"] == "context"
     assert "bình minh" in context["guidance"]
@@ -975,17 +988,68 @@ def test_creative_support_agents_are_optional_stateless_and_useful():
     mind = analyze_psychology("Lan sợ hãi khi nghe tiếng động", character="Lan")
     assert mind["agent"] == "psychology" and "sợ hãi" in mind["emotion"]
     assert mind["pacing"]
-    only_context = build_creative_guidance("Cảnh đêm trong rừng", context_enabled=True, psychology_enabled=False,
+    only_context = build_creative_guidance("Cảnh đêm trong rừng", outline_enabled=False,
+                                           context_enabled=True, psychology_enabled=False,
                                            summary_enabled=False)
     assert [agent["agent"] for agent in only_context["agents"]] == ["context"]
     assert "psychology" not in only_context["guidance"]
     both = build_creative_guidance("Lan mừng khi trở về", character="Lan")
-    assert [agent["agent"] for agent in both["agents"]] == ["context", "psychology", "summary"]
+    assert [agent["agent"] for agent in both["agents"]] == ["outline_pacing", "context", "psychology", "summary"]
     summary = next(agent for agent in both["agents"] if agent["agent"] == "summary")
     assert summary["title"] == "Sub-agent Tóm tắt"
     assert "Lan mừng khi trở về" in summary["summary"]
-    only_summary = build_creative_guidance("Lan rời đảo lúc bình minh", context_enabled=False,
-                                           psychology_enabled=False, summary_enabled=True)
+    assert [agent["agent"] for agent in both["agents"]] == ["outline_pacing", "context", "psychology", "summary"]
+    outline = analyze_outline_pacing("Lan đối mặt với cánh cửa khóa. Cô nghe tiếng động.")
+    assert outline["agent"] == "outline_pacing"
+    assert all(outline[key] for key in ("opening_hook", "climax", "cliffhanger"))
+    assert "tránh kể lể" in outline["opening_hook"]
+    only_outline = build_creative_guidance(
+        "Lan đối mặt với cánh cửa khóa.", outline_enabled=True, context_enabled=False,
+        psychology_enabled=False, consistency_enabled=False, summary_enabled=False,
+    )
+    assert [agent["agent"] for agent in only_outline["agents"]] == ["outline_pacing"]
+    no_outline = build_creative_guidance(
+        "Lan đối mặt với cánh cửa khóa.", outline_enabled=False, context_enabled=False,
+        psychology_enabled=False, consistency_enabled=False, summary_enabled=False,
+    )
+    assert no_outline["agents"] == []
+
+    bible = {"characters": [{"name": "Lan", "personality": "Tò mò"}],
+             "plot_summaries": [{"summary": "Lan tìm thấy bản đồ."}]}
+    draft = "Lan thờ ơ, không quan tâm. Lan thờ ơ, không quan tâm. " + "Lan đi qua cánh cửa " * 15 + "."
+    review = analyze_consistency_review(draft, summary="Lan tìm thấy bản đồ.", story_bible=bible)
+    assert review["agent"] == "consistency_review"
+    assert review["reviewed_against"] == {"summary_available": True, "story_bible_available": True}
+    assert {note["category"] for note in review["notes"]} >= {"repetition", "tts_readability", "character_consistency"}
+    targeted = analyze_consistency_review(
+        "Mục tiêu tức thời: tìm thứ cần tìm. Trở ngại là cửa khóa. Lạnh toát sống lưng. "
+        "Lạnh toát sống lưng. " + "Lan bước qua hành lang tối và nhìn quanh căn phòng trống " * 8
+    )
+    categories = {note["category"] for note in targeted["notes"]}
+    assert {"meta_leak", "sensory_motif_repetition", "vague_detail", "tts_readability"} <= categories
+    assert all(note["message"] for note in targeted["notes"])
+    assert len(VOICE_SAMPLE.split()) in range(90, 160)
+    assert "200–300" in CRAFT_RULES and "35–40" in CRAFT_RULES
+    assert all(label in ANTI_SLOP_RULES for label in ("mục tiêu tức thời", "trở ngại là", "lạnh toát sống lưng"))
+    assert bible["characters"][0]["personality"] == "Tò mò"  # Review never mutates the bible.
+    no_bible = analyze_consistency_review("Lan đã rời đảo.", story_bible=None)
+    assert no_bible["reviewed_against"]["story_bible_available"] is False
+    assert isinstance(no_bible["notes"], list)
+    only_review = build_creative_guidance(
+        draft, outline_enabled=False, context_enabled=False, psychology_enabled=False,
+        consistency_enabled=True, summary_enabled=False, draft=draft, summary="Lan tìm thấy bản đồ.",
+        story_bible=bible,
+    )
+    assert [agent["agent"] for agent in only_review["agents"]] == ["consistency_review"]
+    assert analyze_outline_pacing(None)["opening_hook"]
+    assert analyze_consistency_review(None)["notes"] == []
+    empty_agents = build_creative_guidance(
+        None, outline_enabled=True, context_enabled=False, psychology_enabled=False,
+        consistency_enabled=True, summary_enabled=False, draft="", story_bible=None,
+    )
+    assert [agent["agent"] for agent in empty_agents["agents"]] == ["outline_pacing", "consistency_review"]
+    only_summary = build_creative_guidance("Lan rời đảo lúc bình minh", outline_enabled=False,
+                                           context_enabled=False, psychology_enabled=False, summary_enabled=True)
     assert [agent["agent"] for agent in only_summary["agents"]] == ["summary"]
 
 
@@ -1005,8 +1069,11 @@ def test_generation_injects_optional_agent_guidance_and_tts_progress(tmp_path):
         return {"ok": True, "script_text": "demo script"}
     result = controller.generate_audio(service=fake_generator)
     assert result["ok"] is True
+    assert "Sub-agent Dàn ý & Nhịp truyện" in captured["request"]["creative_guidance"]
     assert "Sub-agent Bối cảnh" in captured["request"]["creative_guidance"]
     assert "Sub-agent Tâm lý" in captured["request"]["creative_guidance"]
+    assert set(captured["request"]["outline_pacing"]) == {"opening_hook", "climax", "cliffhanger"}
+    assert "summary" not in [agent["agent"] for agent in controller.last_creative_guidance["agents"][:3]]
     assert controller.tts_progress == 0.0
     voice_file = tmp_path / "agent-voice.mp3"
     voice_file.write_bytes(b"voice")
@@ -1019,9 +1086,14 @@ def test_generation_injects_optional_agent_guidance_and_tts_progress(tmp_path):
     assert controller.tts_progress == 1.0
     controller.context_agent_enabled = False
     controller.psychology_agent_enabled = True
+    controller.outline_agent_enabled = False
+    controller.consistency_agent_enabled = True
     controller.generate_audio(service=fake_generator)
+    assert "Sub-agent Dàn ý & Nhịp truyện" not in captured["request"]["creative_guidance"]
     assert "Sub-agent Bối cảnh" not in captured["request"]["creative_guidance"]
     assert "Sub-agent Tâm lý" in captured["request"]["creative_guidance"]
+    assert "Sub-agent Rà soát nhất quán" in captured["request"]["post_write_guidance"]
+    assert isinstance(captured["request"]["consistency_notes"], list)
 
 
 def test_audio_playback_checks_file_size_and_reports_play_errors(monkeypatch, tmp_path):
@@ -1444,10 +1516,16 @@ def test_tts_progress_bar_and_agent_controls_are_rendered_in_settings():
     settings = source[source.index("def _settings(self):"):source.index("def _render_model_picker(self, parent):")]
     assert "self.tts_progress_bar = ctk.CTkProgressBar(self.page)" in settings
     assert 'pack(fill="x", side="bottom"' in settings
-    assert 'text="Bối cảnh"' in settings and 'text="Tâm lý"' in settings
-    agent_area = settings[settings.index('self._label(right, "Agent hỗ trợ sáng tạo · tùy chọn")'):settings.index('self.run_test_button =')]
+    assert all(f'"{label}"' in settings for label in (
+        "Dàn ý & Nhịp truyện", "Bối cảnh", "Tâm lý", "Rà soát nhất quán", "Tóm tắt",
+    ))
+    agent_area = settings[settings.index('self._label(right, "Agent hỗ trợ sáng tạo · tùy chọn")'):settings.index("action_row = ctk.CTkFrame(right") ]
     assert "CTkCheckBox" in agent_area and "CTkButton" not in agent_area
-    assert "CTkLabel" not in agent_area and "guidance" not in agent_area
+    assert "style_checkbox(checkbox, mode=self.theme_mode)" in agent_area
+    assert "PALETTES[self.theme_mode].text_muted" in agent_area and "guidance" not in agent_area
+    assert "self.outline_agent_enabled = True" in source
+    assert "self.consistency_agent_enabled = False" in source
+    assert "outline_agent_enabled" in agent_area and "consistency_agent_enabled" in agent_area
     assert 'text="Xuất voice · Bước 2"' in settings
     assert "state=\"disabled\"" in settings
     assert 'text="Chạy thử · Bước 1"' in settings

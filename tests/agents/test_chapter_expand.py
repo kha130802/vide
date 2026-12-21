@@ -112,6 +112,31 @@ def test_three_failed_expands_mark_failed_short_and_stop_pipeline():
     assert len(project["chapters"]) == 1
 
 
+def test_writer_and_expander_receive_shared_rules_without_state_contract_changes():
+    project = {"status": "generating", "chapters": [], "checkpoint": {}}
+    received = {}
+
+    def writer(_index, outline, _bible):
+        received["writer"] = outline
+        return body_with_words(1200, "draft")
+
+    def expander(_previous, bible, _attempt):
+        received["expander"] = bible.get("_expansion_prompt_rules", "")
+        return body_with_words(1501, "expanded")
+
+    result = write_chapters_in_order(
+        project, {"topic": "story", "genres": [], "world_laws": [], "characters": []},
+        1, lambda _index: {"beats": ["Lan nghe tiếng chuông"]}, writer, expander,
+    )
+    assert "CRAFT" in received["writer"]["writer_rules"]
+    assert "ANTI-SLOP" in received["writer"]["writer_rules"]
+    assert "MẪU NHỊP VĂN" in received["writer"]["writer_rules"]
+    assert "Không chèn thêm tính từ cảm giác" in received["expander"]
+    assert "_expansion_prompt_rules" not in project["chapters"][0]
+    assert "writer_rules" not in project["chapters"][0]
+    assert "summary" not in result[0]
+
+
 def test_non_repeating_expansion_required():
     item = chapter("Same sentence. " * 10)
     with pytest.raises(ExpansionRejectedError, match="repeats"):
@@ -142,7 +167,37 @@ def test_completed_chapter_is_preserved_and_writer_reads_bible_before_next():
     assert len(out) == 2
 
 
+def test_consistency_review_runs_after_expand_before_summary_and_stays_out_of_project_state():
+    project = {"status": "generating", "chapters": [], "checkpoint": {}}
+    calls = []
+    bible = {"topic": "story", "genres": ["drama"], "world_laws": [],
+             "characters": [], "plot_summaries": [], "continuity_notes": []}
+
+    def writer(_index, _outline, _bible):
+        return body_with_words(1501, "draft") + ". Lan ở lại."
+
+    def expand(previous, _bible, _attempt):
+        return previous + " Lan mở cánh cửa."
+
+    chapter = generate_chapter(
+        project, bible, 1, {"opening_hook": "Mở thẳng vào cảnh"}, writer, expand,
+        consistency_review=lambda body, snapshot: (
+            calls.append(("review", body, snapshot["topic"])) or
+            {"agent": "consistency_review", "notes": [{"category": "repetition"}]}
+        ),
+        summary_for_review=lambda body, _snapshot: calls.append(("summary", body)) or "Lan mở cánh cửa.",
+    )
+
+    assert [call[0] for call in calls] == ["review", "summary"]
+    assert calls[0][1].endswith("Lan ở lại.")  # A sufficiently long chapter is not expanded.
+    assert chapter["consistency_review"]["notes"][0]["category"] == "repetition"
+    assert chapter["summary"] == "Lan mở cánh cửa."
+    assert "consistency_review" not in project["chapters"][0]
+    assert "summary" not in project["chapters"][0]
+
+
 def test_guard_blocks_tts_full_and_publish_until_chapters_complete():
+
     with pytest.raises(ChapterTooShortError):
         assert_media_or_publish_allowed({"chapters": [chapter(body_with_words(1500))]}, "tts_full")
     with pytest.raises(ChapterTooShortError):

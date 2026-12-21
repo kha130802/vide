@@ -5,8 +5,19 @@ from collections import Counter
 from typing import Any, Callable, Mapping
 
 from ..wordcount import CHAPTER_WORD_FAIL_THRESHOLD, MIN_CHAPTER_WORD_COUNT, count_words
+from ...backend.creative_support_service import ANTI_SLOP_RULES, CRAFT_RULES, VOICE_SAMPLE
 
 EXPAND_ATTEMPTS_MAX = 3
+
+EXPANSION_PROMPT_RULES = f"""MỞ RỘNG CHƯƠNG — GIỮ MẠCH VÀ TĂNG DIỄN BIẾN
+Mở rộng bằng diễn biến phụ có căn cứ, thoại có mục đích, phát hiện hoặc chi tiết cụ thể mới. Không chèn thêm tính từ cảm giác để lấp độ dài; không nhắc lại, diễn đạt lại hay kéo dài câu/ý đã có. Giữ nguyên canon, ngôi kể và giọng văn của bản nháp; chỉ trả nội dung chương.
+
+{CRAFT_RULES}
+
+{ANTI_SLOP_RULES}
+
+MẪU NHỊP VĂN (tham khảo nhịp, không sao chép câu chữ):
+{VOICE_SAMPLE}"""
 
 
 class ExpansionRejectedError(ValueError):
@@ -32,6 +43,8 @@ def expand_chapter(
     chapter: dict[str, Any],
     story_bible: Mapping[str, Any],
     expander: Callable[[str, Mapping[str, Any], int], str],
+    *,
+    prompt_rules: str = EXPANSION_PROMPT_RULES,
 ) -> dict[str, Any]:
     """Expand chapter to threshold, with no more than three provider attempts.
 
@@ -55,7 +68,9 @@ def expand_chapter(
         raise ValueError("expand_attempts must be an integer from 0 to 3")
     while count <= CHAPTER_WORD_FAIL_THRESHOLD and attempts < EXPAND_ATTEMPTS_MAX:
         attempts += 1
-        candidate = expander(body, story_bible, attempts)
+        expansion_context = dict(story_bible)
+        expansion_context["_expansion_prompt_rules"] = prompt_rules
+        candidate = expander(body, expansion_context, attempts)
         _validate_expansion(body, candidate)
         body = candidate
         count = count_words(body)

@@ -311,6 +311,21 @@ def style_button(
     return btn
 
 
+def style_checkbox(checkbox: Any, *, mode: str | None = None) -> Any:
+    """Apply semantic palette tokens to a ``CTkCheckBox``-like widget."""
+    palette = get_palette(mode)
+    checkbox.configure(
+        fg_color=palette.accent,
+        hover_color=palette.accent_hover,
+        text_color=palette.text_primary,
+        checkmark_color=palette.accent_text,
+        border_color=palette.border,
+        border_width=LAYOUT.border_width,
+        corner_radius=LAYOUT.radius_sm,
+    )
+    return checkbox
+
+
 def style_entry(entry: Any, *, mode: str | None = None) -> Any:
     """Apply consistent styling to a ``CTkEntry``-like widget."""
     palette = get_palette(mode)
@@ -387,6 +402,7 @@ __all__ = [
     "resolve_font_family",
     "style_button",
     "style_card",
+    "style_checkbox",
     "style_entry",
     "style_textbox",
 ]

@@ -20,14 +20,14 @@ from src.backend import (
 from src.backend.api_config_service import load_provider_ui_meta, official_llms, normalize_official_model_ids, save_api_provider, save_api_selection
 from src.backend.account_service import account_key, load_accounts, save_accounts
 from src.backend.audio_generation_service import generate_audio_preview
-from src.backend.creative_support_service import build_creative_guidance
+from src.backend.creative_support_service import CREATIVE_AGENT_METADATA, analyze_consistency_review, build_creative_guidance
 from src.backend.social_post_service import (PLATFORMS, build_post, post_preview, save_draft, transition_post,
     load_social_accounts, save_social_account, select_social_account, delete_social_account,
     suggested_title, default_schedule, validate_post)
 from src.backend.image_clip_service import IMAGE_MODES, load_image_config, save_image_config, validate_image, make_default_image, generate_image_from_story, build_final_clip
 from src.ui.theme import (DEFAULT_THEME_MODE, PALETTES, LAYOUT, TYPOGRAPHY_SCALE, make_font,
     get_font_spec, resolve_font_family, apply_appearance_mode, style_card, style_button,
-    style_entry, style_textbox, mask_secret_preview)
+    style_entry, style_textbox, style_checkbox, mask_secret_preview)
 
 TAB_TITLES = ("Chọn dạng", "Thiết lập & Nghe thử", "Channel")
 BASIC_GENRES = ("Phiêu lưu", "Kinh dị", "Tình cảm", "Hài hước", "Khoa học viễn tưởng", "Trinh thám")
@@ -82,8 +82,10 @@ class DesktopAppController:
         self.script_step_status = "Chưa chạy"
         self.tts_step_status = "Chưa chạy"
         self.tts_progress = 0.0
+        self.outline_agent_enabled = True
         self.context_agent_enabled = True
         self.psychology_agent_enabled = True
+        self.consistency_agent_enabled = False
         self.summary_agent_enabled = True
         self.last_creative_guidance = {"agents": [], "guidance": ""}
         self.creative_brief = ""
@@ -387,13 +389,22 @@ class DesktopAppController:
             callback = getattr(self, "progress_callback", None)
             if callback:
                 callback(stage, status, self.tts_progress)
+        # Outline/context/psychology run before the writer. Review and summary
+        # run after the generated draft is available (see below).
         guidance = build_creative_guidance(
-            request.get("creative_brief", ""), context_enabled=self.context_agent_enabled,
-            psychology_enabled=self.psychology_agent_enabled, summary_enabled=self.summary_agent_enabled,
-            genre=", ".join(chosen_genres),
+            request.get("creative_brief", ""), outline_enabled=self.outline_agent_enabled,
+            context_enabled=self.context_agent_enabled, psychology_enabled=self.psychology_agent_enabled,
+            consistency_enabled=False, summary_enabled=False, genre=", ".join(chosen_genres),
             character=request["character"], scene=request.get("scene", ""), emotion=request.get("emotion", ""))
         self.last_creative_guidance = guidance
         request["creative_guidance"] = guidance["guidance"]
+        outline = next((agent for agent in guidance["agents"] if agent["agent"] == "outline_pacing"), None)
+        if outline is not None:
+            request["outline_pacing"] = {
+                "opening_hook": outline["opening_hook"],
+                "climax": outline["climax"],
+                "cliffhanger": outline["cliffhanger"],
+            }
         result = (service or self.generation_service)(
             provider_config, request,
             tts_config={"provider": tts_provider, "model": self.tts_model, "mode": self.tts_mode, "language": self.tts_language},
@@ -402,6 +413,21 @@ class DesktopAppController:
             self.script_step_status = "Thất bại"
             raise RuntimeError("Bước 1: LLM không hoàn tất việc tạo kịch bản.")
         self.generated_script_text = str(result.get("script_text") or result.get("text") or "").strip()
+        post_write_guidance = build_creative_guidance(
+            request.get("creative_brief", ""), outline_enabled=False,
+            context_enabled=False, psychology_enabled=False,
+            consistency_enabled=self.consistency_agent_enabled,
+            summary_enabled=self.summary_agent_enabled, draft=self.generated_script_text,
+            genre=", ".join(chosen_genres), character=request["character"],
+            scene=request.get("scene", ""), emotion=request.get("emotion", ""))
+        self.last_creative_guidance = {
+            "agents": [*guidance["agents"], *post_write_guidance["agents"]],
+            "guidance": "\n".join(part for part in (guidance["guidance"], post_write_guidance["guidance"]) if part),
+        }
+        request["post_write_guidance"] = post_write_guidance["guidance"]
+        request["consistency_notes"] = next(
+            (agent["notes"] for agent in post_write_guidance["agents"] if agent["agent"] == "consistency_review"), []
+        )
         self.last_generation_request = {**request, "creative_guidance": request.get("creative_guidance", "")}
         self.last_tts_config = {"provider": tts_provider, "model": self.tts_model, "mode": self.tts_mode, "language": self.tts_language}
         self.last_tts_output_dir = output_dir
@@ -797,11 +823,12 @@ class DesktopAppController:
         return self.assistant_open
 
     def analyze_support_agent(self, agent, brief):
-        if agent not in {"context", "psychology", "summary"}:
+        if agent not in {"outline_pacing", "context", "psychology", "consistency_review", "summary"}:
             raise ValueError("Sub-agent không hợp lệ")
         result = build_creative_guidance(
-            brief, context_enabled=agent == "context", psychology_enabled=agent == "psychology",
-            summary_enabled=agent == "summary",
+            brief, outline_enabled=agent == "outline_pacing", context_enabled=agent == "context",
+            psychology_enabled=agent == "psychology", consistency_enabled=agent == "consistency_review",
+            summary_enabled=agent == "summary", draft=brief,
             genre=", ".join(self.genres), character=self.main_character)
         self.last_creative_guidance = result
         return result["agents"][0] if result["agents"] else {"guidance": "Chưa có gợi ý."}
@@ -1239,6 +1266,7 @@ class VideDesktopApp:
                             variant = "primary" if getattr(widget, "_vide_primary", False) else "secondary"
                         style_button(widget, variant, mode=self.theme_mode)
                     elif isinstance(widget, ctk.CTkEntry): style_entry(widget, mode=self.theme_mode)
+                    elif isinstance(widget, ctk.CTkCheckBox): style_checkbox(widget, mode=self.theme_mode)
                     elif isinstance(widget, ctk.CTkTextbox): style_textbox(widget, mode=self.theme_mode)
                     elif isinstance(widget, ctk.CTkFrame) and getattr(widget, "_vide_card", False):
                         style_card(widget, elevated=bool(getattr(widget, "_vide_elevated", False)), mode=self.theme_mode)
@@ -1341,16 +1369,43 @@ class VideDesktopApp:
         self.tts_step_label = ctk.CTkLabel(right, text="Bước 2: Tạo voice (TTS) · Chưa chạy", anchor="w", text_color=self.colors["muted"], wraplength=390)
         self.tts_step_label.pack(fill="x", padx=16, pady=2)
         self._label(right, "Agent hỗ trợ sáng tạo · tùy chọn")
+        self.outline_agent_var = ctk.BooleanVar(value=self.controller.outline_agent_enabled)
         self.context_agent_var = ctk.BooleanVar(value=self.controller.context_agent_enabled)
         self.psychology_agent_var = ctk.BooleanVar(value=self.controller.psychology_agent_enabled)
+        self.consistency_agent_var = ctk.BooleanVar(value=self.controller.consistency_agent_enabled)
         self.summary_agent_var = ctk.BooleanVar(value=self.controller.summary_agent_enabled)
         agent_row = ctk.CTkFrame(right, fg_color="transparent"); agent_row.pack(fill="x", padx=12)
-        ctk.CTkCheckBox(agent_row, text="Bối cảnh", variable=self.context_agent_var, command=lambda: setattr(self.controller, "context_agent_enabled", bool(self.context_agent_var.get()))).pack(side="left", padx=4)
-        ctk.CTkCheckBox(agent_row, text="Tâm lý", variable=self.psychology_agent_var, command=lambda: setattr(self.controller, "psychology_agent_enabled", bool(self.psychology_agent_var.get()))).pack(side="left", padx=4)
-        ctk.CTkCheckBox(agent_row, text="Tóm tắt", variable=self.summary_agent_var, command=lambda: setattr(self.controller, "summary_agent_enabled", bool(self.summary_agent_var.get()))).pack(side="left", padx=4)
-        self.run_test_button = ctk.CTkButton(right, text="Chạy thử · Bước 1", command=self._run_configuration_test)
+        agent_controls = (
+            ("outline_agent_var", "outline_agent_enabled", "Dàn ý & Nhịp truyện"),
+            ("context_agent_var", "context_agent_enabled", "Bối cảnh"),
+            ("psychology_agent_var", "psychology_agent_enabled", "Tâm lý"),
+            ("consistency_agent_var", "consistency_agent_enabled", "Rà soát nhất quán"),
+            ("summary_agent_var", "summary_agent_enabled", "Tóm tắt"),
+        )
+        for index, (var_name, attr_name, label) in enumerate(agent_controls):
+            variable = getattr(self, var_name)
+            checkbox = ctk.CTkCheckBox(
+                agent_row, text=label, variable=variable,
+                command=lambda value=variable, attr=attr_name: setattr(self.controller, attr, bool(value.get())),
+            )
+            style_checkbox(checkbox, mode=self.theme_mode)
+            checkbox.grid(row=index // 2, column=index % 2, sticky="w", padx=4, pady=3)
+        agent_description = ctk.CTkLabel(
+            agent_row,
+            text=(f"{CREATIVE_AGENT_METADATA['outline_pacing']['description']}  "
+                  f"{CREATIVE_AGENT_METADATA['consistency_review']['description']}"),
+            font=make_font("small"), text_color=PALETTES[self.theme_mode].text_muted,
+            wraplength=360, justify="left",
+        )
+        agent_description.grid(row=3, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 4))
+        action_row = ctk.CTkFrame(right, fg_color="transparent")
+        action_row.pack(fill="x", padx=16, pady=(6, 4))
+        self.run_test_button = ctk.CTkButton(action_row, text="Chạy thử · Bước 1", command=self._run_configuration_test)
         self.run_test_button._vide_variant = "primary"
-        self.run_test_button.pack(anchor="w", padx=16, pady=(6, 4))
+        self.run_test_button.pack(side="left", padx=(0, 6))
+        self.script_draft_button = ctk.CTkButton(action_row, text="Xem bản thảo", command=self._show_script_draft, state="disabled")
+        self.script_draft_button._vide_variant = "secondary"
+        self.script_draft_button.pack(side="left")
         self.export_voice_button = ctk.CTkButton(right, text="Xuất voice · Bước 2", command=self._export_voice, state="disabled")
         self.export_voice_button._vide_variant = "secondary"
         self.export_voice_button.pack(anchor="w", padx=16, pady=(0, 8))
@@ -1701,10 +1756,14 @@ class VideDesktopApp:
         self.controller.ending = self.ending.get()
         self.controller.progress_callback = lambda _stage, _status, progress: self.tts_progress_bar.set(progress) if hasattr(self, "tts_progress_bar") else None
         self.controller.voice_gender = self.voice.get()
+        if hasattr(self, "outline_agent_var"):
+            self.controller.outline_agent_enabled = bool(self.outline_agent_var.get())
         if hasattr(self, "context_agent_var"):
             self.controller.context_agent_enabled = bool(self.context_agent_var.get())
         if hasattr(self, "psychology_agent_var"):
             self.controller.psychology_agent_enabled = bool(self.psychology_agent_var.get())
+        if hasattr(self, "consistency_agent_var"):
+            self.controller.consistency_agent_enabled = bool(self.consistency_agent_var.get())
         if hasattr(self, "summary_agent_var"):
             self.controller.summary_agent_enabled = bool(self.summary_agent_var.get())
         if getattr(self, "tts_mode", None) is not None:
@@ -1730,7 +1789,9 @@ class VideDesktopApp:
             self._update_step_labels()
             if hasattr(self, "tts_progress_bar"):
                 self.tts_progress_bar.set(self.controller.tts_progress)
-            self.config_test_status.configure(text="Bước 1 hoàn tất: kịch bản đã sẵn sàng. Bấm Xuất voice khi muốn chạy Bước 2.", text_color="#36a269")
+            self.config_test_status.configure(text="Bước 1 hoàn tất: hãy xem bản thảo, sau đó bấm Xuất voice để chạy Bước 2.", text_color="#36a269")
+            if hasattr(self, "script_draft_button"):
+                self.script_draft_button.configure(state="normal")
             if hasattr(self, "export_voice_button"):
                 self.export_voice_button.configure(state="normal")
             if hasattr(self, "preview_label"):
@@ -1782,6 +1843,40 @@ class VideDesktopApp:
             return _finish_success(result)
         except Exception as exc:
             return _finish_error(exc)
+
+    def _show_script_draft(self):
+        text = self.controller.generated_script_text.strip()
+        if not text:
+            return False
+        modal = ctk.CTkToplevel(self.root)
+        modal.title("Bản thảo kịch bản")
+        modal.geometry("760x620")
+        modal.minsize(520, 400)
+        modal.transient(self.root)
+        p = PALETTES[self.theme_mode]
+        modal.configure(fg_color=p.bg_app)
+        panel = ctk.CTkFrame(modal, fg_color=p.bg_surface, corner_radius=LAYOUT.radius_md,
+                             border_width=LAYOUT.border_width, border_color=p.border)
+        panel.pack(fill="both", expand=True, padx=LAYOUT.pad_md, pady=LAYOUT.pad_md)
+        ctk.CTkLabel(panel, text="Bản thảo · xem trước khi xuất voice", font=make_font("heading"),
+                     text_color=p.text_primary).pack(anchor="w", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, LAYOUT.pad_sm))
+        draft = ctk.CTkTextbox(panel, wrap="word", fg_color=p.bg_surface_elevated,
+                               text_color=p.text_primary, border_color=p.border, border_width=LAYOUT.border_width)
+        style_textbox(draft, mode=self.theme_mode)
+        draft.pack(fill="both", expand=True, padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_sm))
+        draft.insert("1.0", text)
+        draft.configure(state="disabled")
+        ctk.CTkLabel(panel, text="Đóng cửa sổ này rồi bấm ‘Xuất voice’ khi bạn đã sẵn sàng.",
+                     text_color=p.text_muted, font=make_font("small")).pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_sm))
+        close_button = ctk.CTkButton(panel, text="Đóng", command=modal.destroy)
+        style_button(close_button, "secondary", mode=self.theme_mode)
+        close_button.pack(anchor="e", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
+        modal.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - modal.winfo_width()) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - modal.winfo_height()) // 2)
+        modal.geometry(f"+{x}+{y}")
+        modal.grab_set()
+        return modal
 
     def _export_voice(self):
         if not self.controller.generated_script_text:
@@ -2019,32 +2114,115 @@ class VideDesktopApp:
         self.controller.manage_social_account("select", account_id=value)
         self._social_capture()
 
+    def _social_account_modal(self, *, account=None):
+        """Show one themed modal for creating or updating a social account."""
+        from urllib.parse import urlsplit
+        editing = account is not None
+        modal = ctk.CTkToplevel(self.root)
+        modal.title("Cập nhật tài khoản MXH" if editing else "Thêm tài khoản MXH")
+        modal.resizable(False, False)
+        modal.transient(self.root)
+        p = PALETTES[self.theme_mode]
+        modal.configure(fg_color=p.bg_surface)
+        body = ctk.CTkFrame(modal, fg_color=p.bg_surface, corner_radius=LAYOUT.radius_md)
+        body.pack(fill="both", expand=True, padx=LAYOUT.pad_md, pady=LAYOUT.pad_md)
+
+        ctk.CTkLabel(body, text="Nền tảng", text_color=p.text_primary).pack(anchor="w", pady=(0, 4))
+        platform_var = ctk.StringVar(value=account.get("platform") if editing else self.social_platform_var.get())
+        platform_menu = ctk.CTkOptionMenu(body, values=list(PLATFORMS), variable=platform_var)
+        platform_menu.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(body, text="Tên tài khoản", text_color=p.text_primary).pack(anchor="w", pady=(0, 4))
+        name_entry = ctk.CTkEntry(body, placeholder_text="Ví dụ: Kênh YouTube chính")
+        name_entry.pack(fill="x", pady=(0, 2))
+        if editing:
+            name_entry.insert(0, account.get("name", ""))
+        name_error = ctk.CTkLabel(body, text="", text_color=p.error, wraplength=420, justify="left")
+        name_error.pack(anchor="w", fill="x", pady=(0, 8))
+        ctk.CTkLabel(body, text="URL endpoint (tuỳ chọn)", text_color=p.text_primary).pack(anchor="w", pady=(0, 4))
+        endpoint_entry = ctk.CTkEntry(body, placeholder_text="https://api.example.com:443/v1 (để trống nếu chưa dùng)")
+        endpoint_entry.pack(fill="x", pady=(0, 2))
+        if editing:
+            endpoint_entry.insert(0, account.get("api_endpoint", ""))
+        endpoint_error = ctk.CTkLabel(body, text="", text_color=p.error, wraplength=420, justify="left")
+        endpoint_error.pack(anchor="w", fill="x", pady=(0, 8))
+        ctk.CTkLabel(body, text="Secret ref (tuỳ chọn)", text_color=p.text_primary).pack(anchor="w", pady=(0, 4))
+        secret_entry = ctk.CTkEntry(body, placeholder_text="env:TEN_BIEN hoặc secretstore:ten-khoa", show="•")
+        secret_entry.pack(fill="x", pady=(0, 2))
+        secret_error = ctk.CTkLabel(body, text="Chỉ nhập tham chiếu; không dán API key thô.", text_color=p.text_muted,
+                                    font=make_font("small"))
+        secret_error.pack(anchor="w", fill="x", pady=(0, 8))
+        result = {"saved": False}
+
+        def save():
+            name = name_entry.get().strip()
+            endpoint = endpoint_entry.get().strip()
+            secret_ref = secret_entry.get().strip()
+            name_error.configure(text="")
+            endpoint_error.configure(text="")
+            secret_error.configure(text="Chỉ nhập tham chiếu; không dán API key thô.", text_color=p.text_muted)
+            if not name:
+                name_error.configure(text="Hãy nhập tên tài khoản.")
+                name_entry.focus_set()
+                return
+            if endpoint:
+                try:
+                    parsed = urlsplit(endpoint)
+                    _ = parsed.port  # Access validates malformed/out-of-range ports.
+                    valid = parsed.scheme.lower() in {"http", "https"} and bool(parsed.hostname) and not parsed.username and not parsed.password and not parsed.fragment
+                except ValueError:
+                    valid = False
+                if not valid:
+                    endpoint_error.configure(text="URL cần bắt đầu bằng http:// hoặc https:// và có host/port hợp lệ.")
+                    endpoint_entry.focus_set()
+                    return
+            if secret_ref and not (secret_ref.startswith("env:") and len(secret_ref) > 4 or
+                                   secret_ref.startswith("secretstore:") and len(secret_ref) > len("secretstore:")):
+                secret_error.configure(text="Secret ref chỉ chấp nhận env:... hoặc secretstore:...; không nhập key thô.",
+                                       text_color=p.error)
+                secret_entry.focus_set()
+                return
+            try:
+                self.controller.manage_social_account(
+                    "save", name=name, platform=platform_var.get(),
+                    account_id=account.get("id") if editing else None,
+                    api_endpoint=endpoint, secret_ref=secret_ref)
+            except (ValueError, OSError) as exc:
+                error_label.configure(text=str(exc))
+                return
+            result["saved"] = True
+            modal.destroy()
+
+        buttons = ctk.CTkFrame(body, fg_color="transparent")
+        buttons.pack(fill="x", pady=(2, 0))
+        cancel_button = ctk.CTkButton(buttons, text="Hủy", command=modal.destroy)
+        style_button(cancel_button, "secondary", mode=self.theme_mode)
+        cancel_button.pack(side="right", padx=(LAYOUT.pad_xs, 0))
+        save_button = ctk.CTkButton(buttons, text="Lưu", command=save)
+        style_button(save_button, "primary", mode=self.theme_mode)
+        save_button.pack(side="right")
+        modal.update_idletasks()
+        width, height = max(480, modal.winfo_reqwidth()), modal.winfo_reqheight()
+        parent_x, parent_y = self.root.winfo_rootx(), self.root.winfo_rooty()
+        parent_w, parent_h = self.root.winfo_width(), self.root.winfo_height()
+        modal.geometry(f"{width}x{height}+{parent_x + max(0, (parent_w - width) // 2)}+{parent_y + max(0, (parent_h - height) // 2)}")
+        modal.grab_set()
+        name_entry.focus_set()
+        self.root.wait_window(modal)
+        if result["saved"]:
+            state = self.controller.social_accounts_state
+            values = [item["id"] for item in state["accounts"]] or ["(Chưa có tài khoản)"]
+            self.social_account_menu.configure(values=values)
+            self.social_account_var.set(self.controller.social_account_id or values[0])
+        return result["saved"]
+
     def _social_add_account(self):
-        import tkinter.simpledialog as simpledialog
-        name = simpledialog.askstring("Tài khoản MXH", "Tên tài khoản:", parent=self.root)
-        if not name: return False
-        platform = self.social_platform_var.get()
-        endpoint = simpledialog.askstring("Endpoint API (tuỳ chọn)", "URL endpoint (để trống nếu chưa dùng):", parent=self.root) or ""
-        secret_ref = simpledialog.askstring("Thông tin xác thực (tuỳ chọn)", "Chỉ nhập env:... / secretstore:...; không dán key thô:", parent=self.root) or ""
-        self.controller.manage_social_account("save", name=name, platform=platform, api_endpoint=endpoint, secret_ref=secret_ref)
-        state = self.controller.social_accounts_state
-        values = [item["id"] for item in state["accounts"]]
-        self.social_account_menu.configure(values=values)
-        self.social_account_var.set(self.controller.social_account_id)
-        return True
+        return self._social_account_modal()
 
     def _social_update_account(self):
-        import tkinter.simpledialog as simpledialog
         account_id = self.social_account_var.get()
         account = next((item for item in self.controller.social_accounts_state["accounts"] if item["id"] == account_id), None)
         if not account: return False
-        name = simpledialog.askstring("Cập nhật tài khoản", "Tên tài khoản:", initialvalue=account["name"], parent=self.root)
-        if not name: return False
-        endpoint = simpledialog.askstring("Endpoint API", "URL endpoint (để trống giữ nguyên):", initialvalue=account.get("api_endpoint", ""), parent=self.root)
-        secret_ref = simpledialog.askstring("Cập nhật tham chiếu credential", "env:... hoặc secretstore:... (để trống giữ hiện tại):", parent=self.root) or ""
-        self.controller.manage_social_account("save", name=name, platform=account["platform"], account_id=account_id,
-            api_endpoint=endpoint or account.get("api_endpoint", ""), secret_ref=secret_ref)
-        return True
+        return self._social_account_modal(account=account)
 
     def _social_delete_account(self):
         account_id = self.social_account_var.get()
