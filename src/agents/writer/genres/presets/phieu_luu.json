@@ -1,0 +1,18 @@
+{
+  "tone_and_pacing": "Nhanh, giàu chuyển động và cảm giác khám phá; mỗi chướng ngại đòi hỏi quan sát, kỹ năng hoặc phối hợp. Xen nhịp hành động với khoảnh khắc định hướng, bảo đảm địa hình và lựa chọn luôn rõ với người nghe.",
+  "chapter_arc": {
+    "single_arc": "Hành trình có đích đến rõ ràng đưa nhóm qua các thử thách tăng dần; kỹ năng và quan hệ được thử thách, cao trào buộc họ phối hợp, kết thúc bằng thành quả hoặc mất mát có căn cứ.",
+    "episodic_arcs": "Mỗi chặng có địa điểm, mục tiêu và trở ngại riêng; vật phẩm, thông tin hoặc tổn thất nối các chặng thành một hành trình lớn, làm thay đổi khả năng và quyết tâm của nhóm."
+  },
+  "must_have_elements": [
+    "Mục tiêu hành trình cụ thể",
+    "Địa hình và nguy cơ được mô tả dễ hình dung",
+    "Nhân vật dùng kỹ năng hoặc hợp tác để vượt thử thách"
+  ],
+  "forbidden_cliches": [
+    "Thoát hiểm nhờ may mắn không được gieo trước",
+    "Địa điểm thay đổi tùy tiện giữa hành động",
+    "Nhân vật phụ chỉ xuất hiện để bị cứu"
+  ],
+  "voice_sample": "Con đường mòn kết thúc ở mép vực. Phía bên kia, cây cầu treo chỉ còn một nửa sàn gỗ. Khoa tháo sợi dây khỏi ba lô, kiểm tra nút thắt rồi buộc vào thân thông. Mai soi đèn xuống dưới. Sương che mất đáy vực, nhưng tiếng nước vọng lên rất gần. “Dây đủ dài không?” cô hỏi. Khoa kéo thử. Đầu dây chạm được tới cột cầu bên kia, vừa khít. Cậu định bước trước thì nghe tiếng lách cách dưới chân. Một tấm ván đang trượt khỏi mép đá. Mai nắm lấy quai áo cậu. Cả hai lùi lại. Họ chuyển đồ nặng sang ba lô của Khoa, rồi dùng móc sắt cố định dây vào rễ cây. Mai đi trước, đặt chân lên phần ván còn chắc. Mỗi bước, cây cầu rung lên một nhịp. Ở giữa vực, cô dừng lại."
+}

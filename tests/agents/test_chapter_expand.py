@@ -10,6 +10,7 @@ from src.agents.wordcount import count_words
 from src.agents.writer.atomic_state import atomic_write_project_state
 from src.agents.writer.expand import ExpansionRejectedError, expand_chapter
 from src.agents.writer.guard import ChapterTooShortError
+from src.backend.creative_support_service import analyze_consistency_review
 from src.agents.writer.pipeline import (
     ChapterGenerationError,
     assert_media_or_publish_allowed,
@@ -149,6 +150,37 @@ def test_writer_pipeline_preserves_expand_api_failure_reason_and_state():
     assert project["chapters"][0]["status"] == "failed"
     assert project["checkpoint"]["reason_code"] == "chapter_too_short"
     assert project["status"] == "failed"
+
+
+def test_genre_profile_is_injected_to_writer_outline_and_consistency_review():
+    project = {"status": "generating", "chapters": [], "checkpoint": {}}
+    profile = {
+        "tone_and_pacing": "Nhịp hồi hộp, câu gọn.",
+        "chapter_arc": {"single_arc": "Khép một vụ.", "episodic_arcs": "Nối nhiều vụ."},
+        "must_have_elements": ["Manh mối cụ thể"],
+        "forbidden_cliches": ["Không có lời giải từ trên trời"],
+        "voice_sample": "Mẫu giọng của thể loại.",
+    }
+    captured = {}
+
+    def writer(_index, outline, _bible):
+        captured["writer_rules"] = outline["writer_rules"]
+        return body_with_words(1501, "draft")
+
+    result = generate_chapter(
+        project, {"topic": "story"}, 1, {}, writer,
+        lambda previous, _bible, _attempt: previous,
+        genre_profile=profile,
+        consistency_review=lambda body, bible: analyze_consistency_review(
+            body, story_bible=bible,
+            genre_profile={"forbidden_cliches": profile["forbidden_cliches"],
+                           "must_have_elements": profile["must_have_elements"]},
+        ),
+    )
+    assert "Nhịp hồi hộp, câu gọn." in captured["writer_rules"]
+    assert "Mẫu giọng của thể loại." in captured["writer_rules"]
+    assert "Không có lời giải từ trên trời" in captured["writer_rules"]
+    assert "genre_element" not in {note["category"] for note in result["consistency_review"]["notes"]}
 
 
 def test_writer_and_expander_receive_shared_rules_without_state_contract_changes():

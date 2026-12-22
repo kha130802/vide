@@ -1,0 +1,248 @@
+from __future__ import annotations
+
+from src.agents.writer.expand import EXPANSION_PROMPT_RULES
+from src.agents.writer.pipeline import write_chapters_in_order
+from src.backend import audio_generation_service
+from src.backend.creative_support_service import (
+    BEAT_TARGET_WORD_MAX,
+    BEAT_TARGET_WORD_MIN,
+    CHAPTER_REVIEW_WARN_WORDS,
+    CHAPTER_TARGET_WORD_MAX,
+    CHAPTER_TARGET_WORD_MIN,
+    CRAFT_RULES,
+    GENRE_VOICE_SAMPLE_NOTE,
+    PACING_LABELS,
+    PACING_MODES,
+    PACING_MODES_RULES,
+    VOICE_SAMPLE_NOTE,
+    analyze_consistency_review,
+    analyze_outline_pacing,
+    analyze_summary,
+    build_creative_guidance,
+)
+
+
+def _words(count: int, token: str = "từ") -> str:
+    return " ".join(f"{token}{i}" for i in range(count))
+
+
+def test_single_and_episodic_arcs_and_canon_tracking():
+    genre_profile = {
+        "chapter_arc": {
+            "single_arc": "Dồn vào một vụ chính.",
+            "episodic_arcs": "Chia linh hoạt nhiều vụ nối tiếp.",
+        },
+        "must_have_elements": ["Manh mối cụ thể"],
+    }
+    short_outline = analyze_outline_pacing(
+        "Lan tìm chìa khóa trong kho.", chapter_count=2, genre_profile=genre_profile
+    )
+    assert short_outline["arc_mode"] == "single_arc"
+    assert "single_arc" in short_outline["guidance"]
+
+    long_outline = analyze_outline_pacing(
+        "Lan điều tra vụ mất tích mới.",
+        chapter_index=5,
+        chapter_count=10,
+        active_arc="Vụ 2: Tín hiệu tầng hầm",
+        resolved_arcs=["Vụ 1: Chiếc hộp gỗ", "vụ 1: chiếc hộp gỗ"],
+        genre_profile=genre_profile,
+    )
+    assert long_outline["arc_mode"] == "episodic_arcs"
+    assert "2–4 chương/vụ" in long_outline["guidance"]
+    assert "đóng vụ ngay" in long_outline["guidance"]
+    assert long_outline["active_arc"] == "Vụ 2: Tín hiệu tầng hầm"
+    assert long_outline["resolved_arcs"] == ["Vụ 1: Chiếc hộp gỗ"]
+    assert "dữ kiện lịch sử" in long_outline["guidance"]
+    assert "không điều tra lại" in long_outline["guidance"]
+
+    summary = analyze_summary(
+        "Lan giải mã tín hiệu mới ở tầng hầm.",
+        active_arc="Vụ 2: Tín hiệu tầng hầm",
+        resolved_arcs=["Vụ 1: Chiếc hộp gỗ", "Vụ 1: Chiếc hộp gỗ"],
+    )
+    assert summary["canon"]["active_arc"] == "Vụ 2: Tín hiệu tầng hầm"
+    assert summary["canon"]["resolved_arcs"] == ["Vụ 1: Chiếc hộp gỗ"]
+    assert "active_arc" in summary["guidance"]
+    assert "resolved_arcs" in summary["guidance"]
+
+
+def test_outline_beats_soft_target_and_review_threshold_below_1400():
+    outline = analyze_outline_pacing("Lan nghe tiếng gõ cửa lúc nửa đêm.", chapter_count=8)
+    assert 5 <= len(outline["beats"]) <= 6
+    assert outline["target_word_range"] == {
+        "min": CHAPTER_TARGET_WORD_MIN,
+        "max": CHAPTER_TARGET_WORD_MAX,
+    } == {"min": 1800, "max": 2400}
+    assert outline["beat_word_range"] == {
+        "min": BEAT_TARGET_WORD_MIN,
+        "max": BEAT_TARGET_WORD_MAX,
+    } == {"min": 350, "max": 450}
+    assert outline["review_warn_threshold"] == CHAPTER_REVIEW_WARN_WORDS == 1400
+    assert "1800–2400" in outline["guidance"]
+    assert "cliffhanger" in outline["guidance"]
+
+    # Deep shortfall below ~1400 warns.
+    short_review = analyze_consistency_review(_words(900, "chữ"))
+    assert "under_target_length" in {note["category"] for note in short_review["notes"]}
+
+    # Between 1400 and 1800 (and 1800+) must NOT force padding warnings.
+    # Also verifies full word count is measured without truncating at 4000 chars.
+    mid_review = analyze_consistency_review(_words(1450, "tiếngviet"))
+    assert mid_review["word_count"] == 1450
+    assert "under_target_length" not in {note["category"] for note in mid_review["notes"]}
+
+    full_review = analyze_consistency_review(_words(1900, "tiếngviet"))
+    assert full_review["word_count"] == 1900
+    assert "under_target_length" not in {note["category"] for note in full_review["notes"]}
+
+    # Missing beats warns when planned < 5 or delivered < expected.
+    missing_plan = analyze_consistency_review(_words(1600), planned_beats=[{"index": 1}, {"index": 2}])
+    assert "missing_beats" in {note["category"] for note in missing_plan["notes"]}
+
+    missing_delivered = analyze_consistency_review(
+        _words(1600), planned_beats=outline["beats"], delivered_beats=3
+    )
+    assert "missing_beats" in {note["category"] for note in missing_delivered["notes"]}
+
+
+def test_pacing_modes_beat_labels_and_voice_sample_note():
+    assert set(PACING_MODES) == {"opening_investigation", "dialogue_confrontation", "climax_ending"}
+    assert "Mở / Điều tra" in PACING_MODES_RULES
+    assert "Thoại / Đối đầu" in PACING_MODES_RULES
+    assert "Cao trào / Chốt chương" in PACING_MODES_RULES
+    assert "chỉ học độ tiết chế, cách chọn từ và góc nhìn" in VOICE_SAMPLE_NOTE
+    assert "không sao chép lặp lại cấu trúc câu" in VOICE_SAMPLE_NOTE
+    assert "VOICE_SAMPLE" not in VOICE_SAMPLE_NOTE
+    assert "chỉ học độ tiết chế, cách chọn từ và góc nhìn" in GENRE_VOICE_SAMPLE_NOTE
+
+    for count in (1, 8):
+        outline = analyze_outline_pacing("Lan mở tập hồ sơ số 12.", chapter_count=count)
+        labels = [beat["pacing_label"] for beat in outline["beats"]]
+        assert all(label in PACING_LABELS for label in labels)
+        assert set(labels) == set(PACING_LABELS)
+        assert all(beat["pacing_mode"] in PACING_MODES for beat in outline["beats"])
+        assert "[nhịp:" in outline["guidance"]
+
+
+def test_craft_rules_action_repetition_and_physical_contradiction_review():
+    assert "rỗng tình tiết" in CRAFT_RULES
+    assert "300 từ đầu" in CRAFT_RULES
+    assert "đứng lên/ngồi xuống/nhìn cửa/nhìn giấy" in CRAFT_RULES
+
+    repeated = (
+        "Lan đứng lên bước quanh bàn làm việc rồi hỏi người bảo vệ. "
+        "Sau vài giây cô ngồi lại ghi số phòng 402 vào sổ tay. "
+        "Vừa dứt lời, Lan đứng lên lần nữa mà chưa có phát hiện mới."
+    )
+    repeat_review = analyze_consistency_review(repeated)
+    assert "action_repetition" in {note["category"] for note in repeat_review["notes"]}
+
+    contradiction = (
+        "Cánh cửa đã khóa chặt và tay nắm cửa không xoay. "
+        "Lan bước ra ngoài hành lang tối để gọi người."
+    )
+    contra_review = analyze_consistency_review(contradiction)
+    assert "physical_contradiction" in {note["category"] for note in contra_review["notes"]}
+
+    unlocked_ok = (
+        "Cánh cửa đã khóa chặt. "
+        "Lan rút chìa số 17 tra vào ổ và mở khóa. "
+        "Cô bước ra ngoài hành lang tối."
+    )
+    unlocked_review = analyze_consistency_review(unlocked_ok)
+    assert "physical_contradiction" not in {note["category"] for note in unlocked_review["notes"]}
+
+    concessive_ok = (
+        "Cửa đã khóa chặt. Dù vậy bóng người vẫn bước qua cửa như ảo ảnh."
+    )
+    concessive_review = analyze_consistency_review(concessive_ok)
+    assert "physical_contradiction" not in {note["category"] for note in concessive_review["notes"]}
+
+    bound_hands = (
+        "Hai tay bị trói chặt sau lưng ghế. "
+        "Nam nhanh tay rút điện thoại gọi cảnh sát."
+    )
+    bound_review = analyze_consistency_review(bound_hands)
+    assert "physical_contradiction" in {note["category"] for note in bound_review["notes"]}
+
+
+def test_pipeline_and_audio_prompt_inject_turn2_rules(monkeypatch, tmp_path):
+    assert "PACING MODES" in EXPANSION_PROMPT_RULES
+    assert "chỉ học độ tiết chế" in EXPANSION_PROMPT_RULES
+
+    project = {"status": "generating", "chapters": [], "checkpoint": {}}
+    captured = {}
+
+    def writer(_index, outline, _bible):
+        captured["outline"] = outline
+        return _words(1550, "câu")
+
+    result = write_chapters_in_order(
+        project,
+        {"topic": "story", "genres": ["Trinh thám"], "world_laws": [], "characters": [], "plot_summaries": []},
+        4,
+        lambda idx: {
+            "brief": f"Chương {idx} điều tra manh mối mới.",
+            "active_arc": "Vụ 2: Phòng lưu trữ",
+            "resolved_arcs": ["Vụ 1: Cánh cửa số 9"],
+        },
+        writer,
+        lambda previous, _bible, _attempt: previous,
+        outline_enabled=True,
+        consistency_enabled=True,
+        summary_enabled=True,
+    )
+    assert len(result) == 4
+    rules = captured["outline"]["writer_rules"]
+    assert "PACING MODES" in rules
+    assert "1800–2400" in rules
+    assert "chỉ học độ tiết chế" in rules
+    assert "Vụ 2: Phòng lưu trữ" in rules
+    assert "Vụ 1: Cánh cửa số 9" in rules
+    assert captured["outline"]["creative_support"]["arc_mode"] == "episodic_arcs"
+    assert 5 <= len(captured["outline"]["creative_support"]["beats"]) <= 6
+    assert "consistency_review" not in project["chapters"][0]
+    assert "summary" not in project["chapters"][0]
+
+    # Audio script prompt carries pacing modes, soft length target, and arc guidance.
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "mock-token")
+    sent_prompts = []
+
+    def fake_request(_url, payload, _token, **_kwargs):
+        sent_prompts.append(payload["messages"][1]["content"])
+        return {"choices": [{"message": {"content": _words(1501, "word")}}]}
+
+    monkeypatch.setattr(audio_generation_service, "_request_json", fake_request)
+    guidance = build_creative_guidance(
+        "Điều tra tiếng gọi từ tầng hầm.",
+        chapter_count=6,
+        active_arc="Vụ 2: Tầng hầm",
+        resolved_arcs=["Vụ 1: Mái tôn"],
+        consistency_enabled=False,
+        summary_enabled=False,
+    )["guidance"]
+    audio_generation_service.generate_audio_preview(
+        {"provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:MOCK"}}, "model": "mock"},
+        {
+            "_step": "script",
+            "creative_guidance": guidance,
+            "active_arc": "Vụ 2: Tầng hầm",
+            "resolved_arcs": ["Vụ 1: Mái tôn"],
+            "genre_profile": {
+                "tone_and_pacing": "Rõ nhịp",
+                "voice_sample": "Mẫu giọng ngắn.",
+                "forbidden_cliches": ["Không giải thích dài"],
+            },
+        },
+        tts_config={"mode": "gtts"},
+        output_dir=tmp_path,
+    )
+    prompt = sent_prompts[0]
+    assert "PACING MODES" in prompt
+    assert "1800–2400" in prompt
+    assert "chỉ học độ tiết chế" in prompt
+    assert "VOICE_SAMPLE" not in prompt
+    assert "active_arc" in prompt and "Vụ 2: Tầng hầm" in prompt
+    assert "resolved_arcs" in prompt and "Vụ 1: Mái tôn" in prompt
+    assert "episodic_arcs" in prompt

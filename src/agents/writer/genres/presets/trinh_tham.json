@@ -1,0 +1,18 @@
+{
+  "tone_and_pacing": "Nhịp điều tra sáng rõ, dựa vào chứng cứ, lời khai và suy luận có thể kiểm tra. Mỗi manh mối cần thay đổi giả thuyết hoặc mở đường hành động; tiết lộ thông tin theo từng lớp, cho người nghe đủ dữ kiện để suy đoán.",
+  "chapter_arc": {
+    "single_arc": "Một vụ án với câu hỏi trung tâm, nhóm nghi vấn có động cơ và chứng cứ được gieo công bằng; điều tra viên nối các dữ kiện, kiểm chứng giả thuyết và kết luận bằng chứng cứ đã xuất hiện.",
+    "episodic_arcs": "Mỗi vụ khép được câu hỏi riêng và để lại hệ quả cho quan hệ hoặc tuyến điều tra dài; manh mối xuyên suốt được tiến triển từng phần, không lấn át lời giải của vụ hiện tại."
+  },
+  "must_have_elements": [
+    "Manh mối được mô tả chính xác và có thể đối chiếu",
+    "Ít nhất hai giả thuyết có căn cứ",
+    "Kết luận dựa trên dữ kiện đã gieo"
+  ],
+  "forbidden_cliches": [
+    "Thủ phạm mới xuất hiện ở đoạn kết",
+    "Thú nhận thay cho chứng cứ",
+    "Che giấu dữ kiện người kể đã biết để đánh lừa"
+  ],
+  "voice_sample": "Thanh đặt hai tấm ảnh cạnh nhau. Cả hai chụp cùng chiếc bàn, nhưng chiếc ly trong ảnh thứ hai đã đổi vị trí. Cô hỏi người phục vụ ai dọn phòng sau khi khách rời đi. Anh ta đáp rằng không ai được vào trước khi cảnh sát tới. Thanh ghi câu trả lời, không phản bác. Mép ảnh thứ nhất có bóng của một bàn tay. Trong biên bản, nhân chứng nói căn phòng khi ấy chỉ có hai người. Thanh phóng to góc ảnh. Chiếc đồng hồ trên tường phản chiếu một bóng người thứ ba, đứng ngoài khung hình. Cô đánh dấu thời gian chụp: sớm hơn cuộc gọi báo án mười một phút. Người cộng sự hỏi liệu đó có phải thủ phạm. Thanh lắc đầu. Một cái bóng không đủ chứng minh ai đã ở trong phòng."
+}

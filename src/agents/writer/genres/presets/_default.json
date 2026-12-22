@@ -1,0 +1,18 @@
+{
+  "tone_and_pacing": "Giọng kể tự nhiên, rõ hình ảnh và dễ nghe bằng TTS. Mở cảnh bằng hành động hoặc chi tiết cụ thể; luân phiên câu vừa với câu ngắn ở lúc căng thẳng. Mỗi đoạn cần đẩy lựa chọn, phát hiện hoặc hệ quả tiến lên.",
+  "chapter_arc": {
+    "single_arc": "Một mục tiêu rõ ràng dẫn tới trở ngại, lựa chọn có giá và kết quả thỏa đáng; khép lại câu hỏi trung tâm, chỉ để dư âm có chủ ý.",
+    "episodic_arcs": "Mỗi chương hoặc vụ việc có mục tiêu, xung đột và kết quả riêng; đồng thời để lại một hệ quả nhỏ nối tiếp tuyến dài, tăng dần stakes mà không lặp công thức."
+  },
+  "must_have_elements": [
+    "Mục tiêu nhân vật thể hiện qua hành động cụ thể",
+    "Quan hệ nhân quả dễ theo dõi",
+    "Một thay đổi hoặc phát hiện có ý nghĩa mỗi cảnh"
+  ],
+  "forbidden_cliches": [
+    "Tình cờ giải quyết nút thắt vào phút cuối",
+    "Nhân vật nói ra cảm xúc thay vì thể hiện",
+    "Lặp lại cùng một nhịp cảnh để kéo dài"
+  ],
+  "voice_sample": "Buổi sáng, Hòa đặt chiếc hộp gỗ lên bàn và nghe bên trong có tiếng gõ. Cậu không mở ngay. Trên nắp hộp, lớp bụi bị quệt thành một đường thẳng, như thể ai vừa kéo nó qua căn phòng. Hòa gọi chị gái. Không ai trả lời. Cậu nhìn đồng hồ, rồi nhìn cánh cửa đang khép hờ. Tiếng gõ vang lên lần nữa, chậm hơn. Hòa lấy khăn phủ tay, nhấc chốt đồng. Bên trong chỉ có một cuộn chỉ đỏ và mảnh giấy ghi tên con phố cũ. Cậu nhận ra nét chữ của mẹ. Ngoài hiên, chiếc xe đạp dựng sát tường bỗng lăn một vòng dù mặt sân phẳng. Hòa gấp mảnh giấy lại. Cậu có thể gọi hàng xóm, hoặc tự đến con phố ấy trước khi trời tối. Cậu cất cuộn chỉ vào túi và khóa cửa sau lưng."
+}

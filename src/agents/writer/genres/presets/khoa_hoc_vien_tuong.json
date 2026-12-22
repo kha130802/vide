@@ -1,0 +1,18 @@
+{
+  "tone_and_pacing": "Ý tưởng khoa học hoặc công nghệ được giải thích bằng tác động cụ thể lên con người, không thành bài giảng. Duy trì quy tắc thế giới nhất quán; để phát hiện và hệ quả dẫn nhịp, xen câu ngắn khi công nghệ vượt tầm kiểm soát.",
+  "chapter_arc": {
+    "single_arc": "Một giả thuyết hoặc công nghệ tạo cơ hội rồi bộc lộ giới hạn; nhân vật thử nghiệm, đối mặt hệ quả đạo đức hoặc vật lý và đưa ra lựa chọn giải quyết xung đột đã đặt ra.",
+    "episodic_arcs": "Mỗi chặng kiểm nghiệm một hệ quả của thế giới hoặc công nghệ, có kết quả riêng; những kết quả tích lũy làm thay đổi xã hội, quan hệ hay hiểu biết về bí ẩn lớn."
+  },
+  "must_have_elements": [
+    "Quy tắc công nghệ hoặc thế giới được nêu rõ",
+    "Giới hạn và cái giá của giải pháp",
+    "Tác động lên đời sống hoặc lựa chọn con người"
+  ],
+  "forbidden_cliches": [
+    "Công nghệ làm được mọi thứ tùy lúc",
+    "Giải thích dài không gắn với hành động",
+    "Khoa học giả làm lời giải không thể kiểm chứng"
+  ],
+  "voice_sample": "Trạm quan sát gửi về một tín hiệu lặp lại sau mỗi mười hai giây. An tắt bộ lọc nhiễu. Chuỗi âm thanh còn nguyên, gồm ba tiếng cao và một quãng lặng. Cô kiểm tra nhật ký máy. Tín hiệu đến từ vệ tinh đã mất liên lạc bốn năm trước. Kỹ sư bên cạnh bảo rằng đồng hồ trên trạm có thể lệch. An so sánh với đồng hồ nguyên tử dưới tầng hầm. Sai số chỉ một phần nghìn giây. Cô phát đoạn ghi âm qua loa. Trong quãng lặng thứ hai, có tiếng thở. Không ai trong phòng cử động. An kéo phổ âm lên màn hình và khoanh vùng dải tần thấp. Tiếng thở ấy trùng với nhịp của chính cô. Cô lùi khỏi micro. Tín hiệu kế tiếp vang lên. Lần này, ba tiếng cao biến thành bốn."
+}

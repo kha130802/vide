@@ -221,14 +221,33 @@ def test_sidebar_routes_have_distinct_views_and_titles() -> None:
         assert callable(getattr(VideDesktopApp, view_name)), route
 
 
-def test_no_code_screen_navigation_and_genre_model_preview_state() -> None:
-    controller = DesktopAppController()
+def test_no_code_screen_navigation_and_genre_model_preview_state(tmp_path: Path) -> None:
+    preferences = tmp_path / "audio_preferences.json"
+    controller = DesktopAppController(audio_preferences_path=preferences)
     assert controller.screen == "dashboard"
     assert controller.navigate("settings") == "settings"
     assert controller.add_genre("  Drama  ") == ["Drama"]
+    assert "Drama" in controller.available_genres
     assert controller.add_genre("Drama") == ["Drama"]
-    assert controller.select_genre("Kinh dị") == ["Drama", "Kinh dị"]
-    assert controller.select_genre("Drama", selected=False) == ["Kinh dị"]
+    assert controller.add_genre(" drama ") == ["Drama"]
+    assert controller.available_genres.count("Drama") == 1
+    assert controller.select_primary_genre("Drama") == ["Drama"]
+    controller.select_genre("Kinh dị")
+    assert controller.select_genre("Drama", selected=False) == ["Drama", "Kinh dị"]
+
+    reopened = DesktopAppController(audio_preferences_path=preferences)
+    assert "Drama" in reopened.available_genres
+    assert reopened.add_genre("Drama") == ["Drama", "Kinh dị"]
+    removed = controller.delete_genre("Drama")
+    assert "Drama" not in removed
+    assert "Drama" not in controller.genres
+    assert "Drama" not in DesktopAppController(audio_preferences_path=preferences).available_genres
+    try:
+        controller.delete_genre("Drama")
+    except ValueError as exc:
+        assert "Không tìm thấy" in str(exc)
+    else:
+        raise AssertionError("deleting a missing genre should be rejected")
     controller.set_model("third_party_gateway", url="https://gateway.example/v1", model="story-model", secret_ref="env:VIDE_API_KEY")
     assert controller.gateway_secret_ref == "env:VIDE_API_KEY"
     controller.set_model("third_party_gateway", url="https://gateway.example/v1", model="story-model", secret_ref="pasted-credential")
@@ -242,6 +261,53 @@ def test_no_code_screen_navigation_and_genre_model_preview_state() -> None:
         pass
     else:
         raise AssertionError("invalid screen should be rejected")
+
+
+def test_delete_genre_removes_only_selected_checkbox(tmp_path: Path) -> None:
+    from src.frontend.app import VideDesktopApp
+
+    class FakeWidget:
+        def __init__(self):
+            self.destroyed = False
+            self.grid_options = None
+        def destroy(self): self.destroyed = True
+        def grid(self, **kwargs): self.grid_options = kwargs
+        def grid_remove(self): self.grid_options = None
+
+    class FakeVar:
+        def __init__(self, value): self.value = value
+        def get(self): return self.value
+        def set(self, value): self.value = value
+
+    class FakeMenu:
+        def configure(self, **kwargs): self.options = kwargs
+
+    class FakeLabel:
+        def configure(self, **kwargs): self.options = kwargs
+
+    app = VideDesktopApp.__new__(VideDesktopApp)
+    app.controller = DesktopAppController(audio_preferences_path=tmp_path / "genres.json")
+    app.controller.add_genre("Drama")
+    app.controller.add_genre("Romance")
+    app.genre_vars = {name: FakeVar(True) for name in app.controller.available_genres}
+    app.genre_check_widgets = {name: FakeWidget() for name in app.controller.available_genres}
+    drama_checkbox = app.genre_check_widgets["Drama"]
+    romance_checkbox = app.genre_check_widgets["Romance"]
+    app.genre_delete_var = FakeVar("Drama")
+    app.genre_delete_menu = FakeMenu()
+    app.genre_info = FakeLabel()
+    app.theme_mode = "light"
+
+    app.controller.select_primary_genre("Romance")
+    app.genre_vars["Romance"].set(False)
+    app.genre_vars["Drama"].set(True)
+    app._delete_genre()
+
+    assert drama_checkbox.destroyed is True
+    assert romance_checkbox.destroyed is False
+    assert set(app.genre_check_widgets) == set(app.controller.available_genres)
+    assert "Drama" not in app.controller.available_genres
+    assert "Romance" in app.controller.available_genres
 
 
 def test_official_llm_selection_filter_and_safe_api_save(tmp_path: Path) -> None:
@@ -787,7 +853,7 @@ def test_dark_mode_toggle_is_stable_across_headless_navigation() -> None:
 
 
 def test_configuration_test_reports_incomplete_then_valid_local_preview(tmp_path: Path):
-    controller = DesktopAppController()
+    controller = DesktopAppController(audio_preferences_path=tmp_path / "audio_preferences.json")
     incomplete = controller.test_audio_configuration(genres=[], chapter_count="bad", voice="")
     assert incomplete["ok"] is False
     assert incomplete["mode"] == "local_preview"
@@ -795,6 +861,7 @@ def test_configuration_test_reports_incomplete_then_valid_local_preview(tmp_path
     assert "Chọn ít nhất một thể loại." in incomplete["issues"]
 
     controller.add_genre("Kinh dị")
+    controller.select_primary_genre("Kinh dị")
     saved = controller.save_official_api("env:CLAUDE_API_KEY", config_path=tmp_path / "api.json")
     assert saved["ok"] is True
     valid = controller.test_audio_configuration(genres=controller.genres, character="Nam", ending="Good Ending", chapter_count="10", voice="Nữ")
@@ -929,7 +996,7 @@ def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
         return {"ok": True, "script_text": "demo script", "text": "demo script"}
     result = controller.generate_audio(character="Nữ", ending="Open Ending", chapter_count=2, voice="Nam", service=fake_generator)
     assert result["ok"] is True
-    assert calls["request"]["genres"] == ["Phiêu lưu"]
+    assert calls["request"]["genres"] == ["Trinh thám", "Phiêu lưu", "Kinh dị"]
     assert calls["request"]["character"] == "Nữ"
     assert calls["request"]["ending"] == "Open Ending"
     assert calls["request"]["chapter_count"] == 1  # Chạy thử luôn giới hạn một chương mẫu.
@@ -1266,7 +1333,9 @@ def test_generation_injects_optional_agent_guidance_and_tts_progress(tmp_path):
     assert "Sub-agent Dàn ý & Nhịp truyện" in captured["request"]["creative_guidance"]
     assert "Sub-agent Bối cảnh" in captured["request"]["creative_guidance"]
     assert "Sub-agent Tâm lý" in captured["request"]["creative_guidance"]
-    assert set(captured["request"]["outline_pacing"]) == {"opening_hook", "climax", "cliffhanger"}
+    assert set(captured["request"]["outline_pacing"]) == {
+        "opening_hook", "climax", "cliffhanger", "chapter_arc", "must_have_elements"
+    }
     assert "summary" not in [agent["agent"] for agent in controller.last_creative_guidance["agents"][:3]]
     assert controller.tts_progress == 0.0
     voice_file = tmp_path / "agent-voice.mp3"

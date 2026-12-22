@@ -2,6 +2,7 @@
 from PyInstaller.utils.hooks import collect_all
 
 datas = [('c:/vide/planning/state.md', 'planning'), ('c:/vide/planning/contract.md', 'planning'), ('c:/vide/tests/contract/api_config.json', 'tests/contract'), ('c:/vide/tests/contract/story_bible.json', 'tests/contract'), ('c:/vide/tests/contract/project_state.json', 'tests/contract'), ('c:/vide/tests/contract/chat_intent_payload.json', 'tests/contract')]
+datas += [(f'c:/vide/src/agents/writer/genres/presets/{name}.json', 'src/agents/writer/genres/presets') for name in ('_default', 'kinh_di', 'trinh_tham', 'tinh_cam', 'hai_huoc', 'khoa_hoc_vien_tuong', 'phieu_luu')]
 binaries = []
 hiddenimports = ['src.backend', 'src.backend.no_code_service', 'src.frontend']
 tmp_ret = collect_all('customtkinter')

@@ -19,8 +19,9 @@ from src.backend import (
 )
 from src.backend.api_config_service import load_provider_ui_meta, official_llms, normalize_official_model_ids, save_api_provider, save_api_selection
 from src.backend.account_service import account_key, load_accounts, save_accounts
-from src.backend.audio_generation_service import generate_audio_preview
+from src.backend.audio_generation_service import generate_audio_preview, generate_genre_profile
 from src.backend.creative_support_service import CREATIVE_AGENT_METADATA, analyze_consistency_review, build_creative_guidance
+from src.agents.writer.genres.profiles import merge_genre_profiles, resolve_genre_profile
 from src.backend.social_post_service import (PLATFORMS, build_post, post_preview, save_draft, transition_post,
     load_social_accounts, save_social_account, select_social_account, delete_social_account,
     suggested_title, default_schedule, validate_post)
@@ -55,6 +56,7 @@ class DesktopAppController:
     def __init__(self, *, account_config_path=None, api_config_path=None, social_accounts_path=None, social_posts_path=None, image_config_path=None, audio_preferences_path=None) -> None:
         self.screen = "dashboard"
         self.genres: list[str] = []
+        self.main_genre: str | None = None
         self.main_character = "Nam"
         self.ending = "Good Ending"
         self.chapter_count = 10
@@ -104,6 +106,29 @@ class DesktopAppController:
         self.image_config_path = image_config_path
         self.audio_preferences_path = audio_preferences_path
         self.audio_preferences = self._load_audio_preferences()
+        saved_genres = self.audio_preferences.get("genres")
+        genre_source = saved_genres if isinstance(saved_genres, list) else BASIC_GENRES
+        self.available_genres = []
+        known_genres = set()
+        for saved_genre in genre_source:
+            if isinstance(saved_genre, str) and saved_genre.strip():
+                name = saved_genre.strip()
+                if name.casefold() not in known_genres:
+                    self.available_genres.append(name)
+                    known_genres.add(name.casefold())
+        self.main_genre = next((name for name in self.available_genres if name.casefold() == str(self.audio_preferences.get("main_genre", "")).casefold()), None)
+        saved_secondary = self.audio_preferences.get("selected_secondary_genres", [])
+        self.genres = [self.main_genre] if self.main_genre else []
+        if isinstance(saved_secondary, list) and "main_genre" in self.audio_preferences:
+            for saved_name in saved_secondary:
+                if not isinstance(saved_name, str) or not saved_name.strip():
+                    continue
+                canonical = next((name for name in self.available_genres if name.casefold() == saved_name.casefold()), None)
+                if canonical and canonical.casefold() != (self.main_genre or "").casefold() and not any(item.casefold() == canonical.casefold() for item in self.genres):
+                    self.genres.append(canonical)
+        if "main_genre" not in self.audio_preferences:
+            # Legacy preferences held available genres only; no genre was selected yet.
+            self.genres = []
         self.image_config = load_image_config(image_config_path)
         self.voice_gender = str(self.audio_preferences.get("voice", "Nữ"))
         self.tts_language = str(self.audio_preferences.get("language", "vi"))
@@ -228,7 +253,9 @@ class DesktopAppController:
         if voice_id is not None: self.tts_voice_id = str(voice_id)
         path = Path(self.audio_preferences_path or get_audio_preferences_path())
         data = {"voice": self.voice_gender, "language": self.tts_language, "mode": self.tts_mode,
-                "voice_id": self.tts_voice_id}
+                "voice_id": self.tts_voice_id, "genres": list(self.available_genres),
+                "main_genre": self.main_genre,
+                "selected_secondary_genres": [name for name in self.genres if name.casefold() != (self.main_genre or "").casefold()]}
         _atomic_write_json(path, data)
         self.audio_preferences = data
         return data
@@ -368,6 +395,18 @@ class DesktopAppController:
 
     def run_script_step(self, *, genres=None, character=None, ending=None, chapter_count=None, voice=None, service=None, output_dir=None):
         chosen_genres = list(genres if genres is not None else self.genres)
+        unique_genres = []
+        seen_genres = set()
+        for item in chosen_genres:
+            if isinstance(item, str) and item.strip() and item.strip().casefold() not in seen_genres:
+                seen_genres.add(item.strip().casefold())
+                unique_genres.append(item.strip())
+        chosen_genres = unique_genres
+        if genres is None and self.main_genre:
+            chosen_genres = [self.main_genre] + [item for item in chosen_genres if item.casefold() != self.main_genre.casefold()]
+        elif genres is not None and chosen_genres:
+            self.main_genre = chosen_genres[0]
+            self.genres = list(chosen_genres)
         count = chapter_count if chapter_count is not None else self.chapter_count
         issues = []
         if not chosen_genres: issues.append("Chọn ít nhất một thể loại.")
@@ -382,13 +421,23 @@ class DesktopAppController:
         if issues:
             raise RuntimeError("Bước 1: " + " ".join(issues))
         provider_config, tts_provider = self._generation_config()
+        def profile_generator(name):
+            return generate_genre_profile(provider_config, name)
+        profile_warning_messages = []
+        genre_profile = merge_genre_profiles(
+            chosen_genres,
+            resolver=lambda name: resolve_genre_profile(
+                name, generator=profile_generator, on_warning=profile_warning_messages.append,
+            ),
+        )
         # Chạy thử luôn tạo đúng một chương mẫu, bất kể số chương toàn dự án.
         self.generated_script_text = ""
         self.last_generation_request = None
         self.voice_output_path = ""
         request = {"genres": chosen_genres, "character": character or self.main_character,
                    "ending": ending or self.ending, "chapter_count": 1, "voice": voice or self.voice_gender,
-                   "account": self.account_name, "creative_brief": self.creative_brief, "_step": "script"}
+                   "account": self.account_name, "creative_brief": self.creative_brief, "_step": "script",
+                   "genre_profile": genre_profile}
         self.script_step_status, self.tts_step_status = "Đang chạy", "Chờ bước 1"
         self.tts_progress = 0.0
         def update_stage(stage, status):
@@ -405,7 +454,11 @@ class DesktopAppController:
             request.get("creative_brief", ""), outline_enabled=self.outline_agent_enabled,
             context_enabled=self.context_agent_enabled, psychology_enabled=self.psychology_agent_enabled,
             consistency_enabled=False, summary_enabled=False, genre=", ".join(chosen_genres),
-            character=request["character"], scene=request.get("scene", ""), emotion=request.get("emotion", ""))
+            character=request["character"], scene=request.get("scene", ""), emotion=request.get("emotion", ""),
+            chapter_count=count,
+            genre_profile={"chapter_arc": genre_profile["chapter_arc"], "must_have_elements": genre_profile["must_have_elements"]})
+        if profile_warning_messages:
+            guidance["guidance"] = "\n".join(profile_warning_messages) + "\n" + guidance["guidance"]
         self.last_creative_guidance = guidance
         request["creative_guidance"] = guidance["guidance"]
         outline = next((agent for agent in guidance["agents"] if agent["agent"] == "outline_pacing"), None)
@@ -414,7 +467,13 @@ class DesktopAppController:
                 "opening_hook": outline["opening_hook"],
                 "climax": outline["climax"],
                 "cliffhanger": outline["cliffhanger"],
+                "chapter_arc": genre_profile["chapter_arc"],
+                "must_have_elements": genre_profile["must_have_elements"],
             }
+            request["beats"] = outline["beats"]
+            request["pacing_modes"] = outline["pacing_modes"]
+            request["target_word_range"] = outline["target_word_range"]
+            request["arc_mode"] = outline["arc_mode"]
         result = (service or self.generation_service)(
             provider_config, request,
             tts_config={"provider": tts_provider, "model": self.tts_model, "mode": self.tts_mode, "language": self.tts_language},
@@ -429,7 +488,9 @@ class DesktopAppController:
             consistency_enabled=self.consistency_agent_enabled,
             summary_enabled=self.summary_agent_enabled, draft=self.generated_script_text,
             genre=", ".join(chosen_genres), character=request["character"],
-            scene=request.get("scene", ""), emotion=request.get("emotion", ""))
+            scene=request.get("scene", ""), emotion=request.get("emotion", ""),
+            planned_beats=outline["beats"] if outline is not None else None,
+            genre_profile={"forbidden_cliches": genre_profile["forbidden_cliches"], "must_have_elements": genre_profile["must_have_elements"], "tone_and_pacing": genre_profile["tone_and_pacing"]})
         self.last_creative_guidance = {
             "agents": [*guidance["agents"], *post_write_guidance["agents"]],
             "guidance": "\n".join(part for part in (guidance["guidance"], post_write_guidance["guidance"]) if part),
@@ -689,7 +750,7 @@ class DesktopAppController:
             "title": "Cấu hình hợp lệ · chạy thử cục bộ, chưa gọi API" if not issues else "Cần hoàn tất cấu hình",
             "issues": issues,
             "summary": {
-                "genre_count": len(genres if genres is not None else self.genres),
+                "genre_count": len({item.casefold() for item in self.normalized_genres(genres)}),
                 "character": character if character is not None else self.main_character,
                 "ending": ending if ending is not None else self.ending,
                 "chapter_count": count,
@@ -706,15 +767,85 @@ class DesktopAppController:
         self.screen = screen
         return screen
 
-    def select_genre(self, genre, selected=True):
+    def normalized_genres(self, genres=None):
+        values = self.genres if genres is None else genres
+        unique = []
+        seen = set()
+        for value in values:
+            if isinstance(value, str) and value.strip() and value.strip().casefold() not in seen:
+                seen.add(value.strip().casefold())
+                unique.append(value.strip())
+        return unique
+
+    @property
+    def secondary_genre_options(self):
+        main_key = (self.main_genre or "").casefold()
+        return [name for name in self.available_genres if name.casefold() != main_key]
+
+    def select_primary_genre(self, genre):
+        if not isinstance(genre, str) or not genre.strip():
+            self.main_genre = None
+            self.genres = []
+            self.save_audio_preferences()
+            return []
         name = genre.strip()
-        if selected and name and name not in self.genres: self.genres.append(name)
-        elif not selected and name in self.genres: self.genres.remove(name)
+        canonical = next((item for item in self.available_genres if item.casefold() == name.casefold()), None)
+        if canonical is None:
+            canonical = name
+            self.available_genres.append(canonical)
+        old_secondaries = list(self.genres[1:]) if self.genres and self.main_genre else list(self.genres)
+        self.main_genre = canonical
+        self.genres = [canonical] + [item for item in old_secondaries if item.casefold() != canonical.casefold()]
+        self.save_audio_preferences()
+        return list(self.genres)
+
+    def select_genre(self, genre, selected=True):
+        if not isinstance(genre, str):
+            return list(self.genres)
+        name = genre.strip()
+        if not name or name.casefold() == (self.main_genre or "").casefold():
+            return list(self.genres)
+        canonical = next((item for item in self.available_genres if item.casefold() == name.casefold()), name)
+        if selected:
+            if not self.main_genre:
+                return self.select_primary_genre(canonical)
+            if not any(item.casefold() == canonical.casefold() for item in self.genres):
+                self.genres.append(canonical)
+        else:
+            self.genres = [item for item in self.genres if item.casefold() != canonical.casefold()]
+            if self.main_genre and not self.genres:
+                self.genres = [self.main_genre]
+        self.save_audio_preferences()
         return list(self.genres)
 
     def add_genre(self, genre):
-        if not genre.strip(): raise ValueError("Thể loại cần có ít nhất một ký tự")
-        return self.select_genre(genre.strip())
+        if not isinstance(genre, str) or not genre.strip():
+            raise ValueError("Thể loại cần có ít nhất một ký tự")
+        name = genre.strip()
+        existing = next((item for item in self.available_genres if item.casefold() == name.casefold()), None)
+        if existing is None:
+            self.available_genres.append(name)
+            self.save_audio_preferences()
+            existing = name
+        if not self.main_genre:
+            return self.select_primary_genre(existing)
+        return self.select_genre(existing)
+
+    def delete_genre(self, genre):
+        if not isinstance(genre, str) or not genre.strip():
+            raise ValueError("Chọn một thể loại cần xóa.")
+        existing = next((item for item in self.available_genres if item.casefold() == genre.strip().casefold()), None)
+        if existing is None:
+            raise ValueError("Không tìm thấy thể loại cần xóa.")
+        old_secondaries = [item for item in self.genres[1:]] if self.main_genre else []
+        self.available_genres.remove(existing)
+        self.genres = [item for item in self.genres if item.casefold() != existing.casefold()]
+        if self.main_genre and existing.casefold() == self.main_genre.casefold():
+            old_secondaries = [item for item in old_secondaries if item.casefold() != existing.casefold()]
+            self.main_genre = old_secondaries[0] if old_secondaries else next(iter(self.available_genres), None)
+            self.genres = ([self.main_genre] if self.main_genre else []) + [item for item in old_secondaries if item.casefold() != (self.main_genre or "").casefold()]
+        self.save_audio_preferences()
+        return list(self.available_genres)
 
     def select_api_section(self, section):
         if section not in {None, "official", "gateway"}: raise ValueError("Mục API không hợp lệ")
@@ -1359,15 +1490,38 @@ class VideDesktopApp:
         body = ctk.CTkScrollableFrame(self.page, fg_color="transparent"); body.pack(fill="both", expand=True)
         left = self._card(body); left.pack(side="left", fill="both", expand=True, padx=(0, 8))
         right = self._card(body); right.pack(side="left", fill="both", expand=True, padx=(8, 0))
-        self._label(left, "Thể loại · chọn nhiều")
+        self._label(left, "Thể loại chính (chọn 1)")
+        primary_values = self.controller.available_genres or [""]
+        if self.controller.main_genre is None and primary_values[0]:
+            self.controller.select_primary_genre(primary_values[0])
+        self.primary_genre_var = ctk.StringVar(value=self.controller.main_genre or primary_values[0])
+        self.primary_genre_menu = ctk.CTkOptionMenu(
+            left, values=primary_values, variable=self.primary_genre_var, width=260,
+            command=self._select_primary_genre,
+        )
+        self.primary_genre_menu.pack(anchor="w", padx=16, pady=(0, 8))
+        self._label(left, "Thể loại phụ (tùy chọn, chọn nhiều)")
         checks = ctk.CTkFrame(left, fg_color="transparent"); checks.pack(fill="x", padx=12)
+        self.genre_checks = checks
         self.genre_vars = {}
-        for i, genre in enumerate(BASIC_GENRES):
-            var = ctk.BooleanVar(value=genre in self.controller.genres); self.genre_vars[genre] = var
-            ctk.CTkCheckBox(checks, text=genre, variable=var, command=lambda name=genre, value=var: self.controller.select_genre(name, value.get())).grid(row=i//2, column=i%2, sticky="w", padx=4, pady=5)
+        self.genre_check_widgets = {}
+        for i, genre in enumerate(self.controller.available_genres):
+            var = ctk.BooleanVar(value=any(item.casefold() == genre.casefold() for item in self.controller.genres[1:]))
+            self.genre_vars[genre] = var
+            checkbox = ctk.CTkCheckBox(checks, text=genre, variable=var, command=lambda name=genre, value=var: self._select_secondary_genre(name, value))
+            self.genre_check_widgets[genre] = checkbox
+            if genre.casefold() == (self.controller.main_genre or "").casefold():
+                checkbox.grid_remove()
+            else:
+                secondary_index = len([name for name in self.controller.available_genres[:i] if name.casefold() != (self.controller.main_genre or "").casefold()])
+                checkbox.grid(row=secondary_index // 2, column=secondary_index % 2, sticky="w", padx=4, pady=5)
         add = ctk.CTkFrame(left, fg_color="transparent"); add.pack(fill="x", padx=14, pady=7)
         self.genre_entry = ctk.CTkEntry(add, placeholder_text="Thể loại mới"); self.genre_entry.pack(side="left", fill="x", expand=True)
         self._button(add, "+", self._add_genre, "secondary", width=42).pack(side="left", padx=5)
+        self.genre_delete_var = ctk.StringVar(value=self.controller.available_genres[0] if self.controller.available_genres else "")
+        self.genre_delete_menu = ctk.CTkOptionMenu(add, values=self.controller.available_genres or [""], variable=self.genre_delete_var, width=150)
+        self.genre_delete_menu.pack(side="left", padx=5)
+        self._button(add, "Xóa", self._delete_genre, "secondary", width=54).pack(side="left", padx=2)
         self.genre_info = ctk.CTkLabel(left, text="", anchor="w", text_color=self.colors["muted"]); self.genre_info.pack(fill="x", padx=16)
         self._label(left, "Nhân vật chính"); self.character = ctk.StringVar(value=self.controller.main_character)
         ctk.CTkSegmentedButton(left, values=["Nam", "Nữ"], variable=self.character, command=lambda value: setattr(self.controller, "main_character", value)).pack(anchor="w", padx=16)
@@ -1769,10 +1923,75 @@ class VideDesktopApp:
         self.preview_label.configure(text="Đã dừng")
         return "stopped"
 
+    def _sync_genre_widgets(self):
+        if not hasattr(self, "genre_vars"):
+            return
+        secondary = {name.casefold() for name in self.controller.genres[1:]}
+        for name, variable in self.genre_vars.items():
+            is_secondary_option = any(item.casefold() == name.casefold() for item in self.controller.secondary_genre_options)
+            if not is_secondary_option:
+                variable.set(False)
+                widget = self.genre_check_widgets.get(name)
+                if widget is not None and hasattr(widget, "grid_remove"):
+                    widget.grid_remove()
+            else:
+                variable.set(name.casefold() in secondary)
+                widget = self.genre_check_widgets.get(name)
+                if widget is not None:
+                    index = self.controller.secondary_genre_options.index(next(item for item in self.controller.secondary_genre_options if item.casefold() == name.casefold()))
+                    widget.grid(row=index // 2, column=index % 2, sticky="w", padx=4, pady=5)
+        if hasattr(self, "primary_genre_menu"):
+            self.primary_genre_menu.configure(values=self.controller.available_genres or [""])
+        if hasattr(self, "primary_genre_var"):
+            self.primary_genre_var.set(self.controller.main_genre or "")
+        if hasattr(self, "genre_delete_menu"):
+            self.genre_delete_menu.configure(values=self.controller.available_genres or [""])
+            if self.genre_delete_var.get() not in self.controller.available_genres:
+                self.genre_delete_var.set(self.controller.available_genres[0] if self.controller.available_genres else "")
+        if hasattr(self, "genre_info"):
+            self.genre_info.configure(text="Đã chọn: " + ", ".join(self.controller.genres), text_color=self.colors["muted"])
+
+    def _select_primary_genre(self, genre):
+        self.controller.select_primary_genre(genre)
+        self._sync_genre_widgets()
+
+    def _select_secondary_genre(self, genre, variable):
+        self.controller.select_genre(genre, variable.get())
+        self._sync_genre_widgets()
+
     def _add_genre(self):
         try:
-            self.controller.add_genre(self.genre_entry.get()); self.genre_info.configure(text="Đã chọn: " + ", ".join(self.controller.genres)); self.genre_entry.delete(0, "end")
-        except ValueError as exc: self.genre_info.configure(text=str(exc), text_color="#bd3d45")
+            name = self.genre_entry.get().strip()
+            self.controller.add_genre(name)
+            name = next(genre for genre in self.controller.available_genres if genre.casefold() == name.casefold())
+            if name not in self.genre_vars:
+                var = ctk.BooleanVar(value=False)
+                self.genre_vars[name] = var
+                checkbox = ctk.CTkCheckBox(
+                    self.genre_checks,
+                    text=name,
+                    variable=var,
+                    command=lambda genre=name, value=var: self._select_secondary_genre(genre, value),
+                )
+                self.genre_check_widgets[name] = checkbox
+            self._sync_genre_widgets()
+            self.genre_delete_var.set(name)
+            self.genre_entry.delete(0, "end")
+        except ValueError as exc:
+            self.genre_info.configure(text=str(exc), text_color="#bd3d45")
+
+    def _delete_genre(self):
+        try:
+            name = self.genre_delete_var.get()
+            self.controller.delete_genre(name)
+            self.genre_vars.pop(name, None)
+            checkbox = self.genre_check_widgets.pop(name, None)
+            if checkbox is not None:
+                checkbox.destroy()
+            self._sync_genre_widgets()
+            self.genre_info.configure(text="Đã xóa thể loại: " + name, text_color=self.colors["muted"])
+        except ValueError as exc:
+            self.genre_info.configure(text=str(exc), text_color="#bd3d45")
 
     def _run_configuration_test(self):
         try:

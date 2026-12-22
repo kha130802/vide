@@ -5,18 +5,26 @@ from collections import Counter
 from typing import Any, Callable, Mapping
 
 from ..wordcount import CHAPTER_WORD_FAIL_THRESHOLD, MIN_CHAPTER_WORD_COUNT, count_words
-from ...backend.creative_support_service import ANTI_SLOP_RULES, CRAFT_RULES, VOICE_SAMPLE
+from ...backend.creative_support_service import (
+    ANTI_SLOP_RULES,
+    CRAFT_RULES,
+    PACING_MODES_RULES,
+    VOICE_SAMPLE,
+    VOICE_SAMPLE_NOTE,
+)
 
 EXPAND_ATTEMPTS_MAX = 3
 
 EXPANSION_PROMPT_RULES = f"""MỞ RỘNG CHƯƠNG — GIỮ MẠCH VÀ TĂNG DIỄN BIẾN
-Mở rộng bản nháp thành toàn bộ chương hoàn chỉnh, tối thiểu {MIN_CHAPTER_WORD_COUNT} từ theo cách đếm khoảng trắng. Nếu bản hiện tại còn ngắn, phải thêm diễn biến phụ có căn cứ, thoại có mục đích, phát hiện và chi tiết cụ thể mới; ưu tiên thêm hành động, lời thoại và hệ quả rõ ràng. Không chèn thêm tính từ cảm giác để lấp độ dài; không nhắc lại, diễn đạt lại hay kéo dài câu/ý đã có. Giữ nguyên canon, ngôi kể và giọng văn của bản nháp; chỉ trả toàn bộ nội dung chương.
+Mở rộng bản nháp thành toàn bộ chương hoàn chỉnh, tối thiểu {MIN_CHAPTER_WORD_COUNT} từ theo cách đếm khoảng trắng (mục tiêu mềm 1.800–2.400 chữ khi đi hết 5–6 beat; ưu tiên chặt chẽ hơn đủ chữ, không độn chữ suông). Nếu bản hiện tại còn ngắn, phải thêm diễn biến phụ có căn cứ, thoại có mục đích, phát hiện và chi tiết cụ thể mới; ưu tiên thêm hành động, lời thoại và hệ quả rõ ràng. Không chèn thêm tính từ cảm giác để lấp độ dài; không nhắc lại, diễn đạt lại hay kéo dài câu/ý đã có. Giữ nguyên canon, ngôi kể và giọng văn của bản nháp; chỉ trả toàn bộ nội dung chương.
 
 {CRAFT_RULES}
 
+{PACING_MODES_RULES}
+
 {ANTI_SLOP_RULES}
 
-MẪU NHỊP VĂN (tham khảo nhịp, không sao chép câu chữ):
+{VOICE_SAMPLE_NOTE}
 {VOICE_SAMPLE}"""
 
 
