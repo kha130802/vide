@@ -25,6 +25,7 @@ from src.backend.creative_support_service import (
     PACING_MODES_RULES,
     VOICE_SAMPLE,
     VOICE_SAMPLE_NOTE,
+    sanitize_tts_text,
 )
 
 from src.backend.api_config_service import resolve_secret_ref
@@ -295,6 +296,144 @@ def _ensure_audio_file(path: Path) -> Path:
     return target
 
 
+def _split_voice_preview(text: str, *, target_words: int = 85) -> tuple[str, str]:
+    """Split on the nearest sentence/paragraph boundary to an ~28s spoken preview."""
+    clean = str(text or "").strip()
+    if not clean:
+        return "", ""
+    pieces = [part for part in re.split(r"(?<=[.!?。！？])\s+|\n{2,}", clean) if part.strip()]
+    if len(pieces) < 2:
+        return clean, ""
+    candidates = []
+    used = 0
+    for index, piece in enumerate(pieces[:-1], start=1):
+        used += len(piece.split())
+        candidates.append((abs(used - target_words), index, used))
+    _distance, boundary, words = min(candidates)
+    # Sentence length is variable; use the closest sentence boundary to the
+    # target rather than truncating a word or guaranteeing an arbitrary duration.
+    preview = "\n".join(piece.strip() for piece in pieces[:boundary]).strip()
+    remainder = "\n".join(piece.strip() for piece in pieces[boundary:]).strip()
+    _logger.info("Voice preview ended at sentence boundary (%d words, target=%d)", words, target_words)
+    return preview, remainder
+
+
+def _split_tts_chunks(text: str, *, max_characters: int = 1100) -> list[str]:
+    """Split long provider requests on sentence boundaries without dropping text."""
+    pieces = [part.strip() for part in re.split(r"(?<=[.!?。！？])\s+|\n+", str(text or "").strip()) if part.strip()]
+    chunks: list[str] = []
+    current = ""
+    for piece in pieces:
+        while len(piece) > max_characters:
+            boundary = max((piece.rfind(mark, 0, max_characters) for mark in ".!?。！？,;，；"), default=-1)
+            boundary = boundary + 1 if boundary > 0 else max_characters
+            fragment, piece = piece[:boundary].strip(), piece[boundary:].strip()
+            if current:
+                chunks.append(current)
+                current = ""
+            if fragment:
+                chunks.append(fragment)
+        candidate = f"{current}\n{piece}" if current else piece
+        if len(candidate) > max_characters:
+            chunks.append(current)
+            current = piece
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _apply_audio_postprocess(path: Path, preset: str, *, timeout: float = 120) -> Path:
+    """Apply the shared FFmpeg audio preset to a provider-produced audio file."""
+    filters = {
+        "warm_story": "equalizer=f=180:t=q:w=1:g=2,acompressor=threshold=-18dB:ratio=2",
+        "dark_thriller": "equalizer=f=120:t=q:w=1:g=3,lowpass=f=9000,acompressor=threshold=-20dB:ratio=2.5",
+    }
+    if not preset:
+        return _ensure_audio_file(path)
+    if preset not in filters:
+        raise RuntimeError("Preset hậu kỳ FFmpeg không được hỗ trợ.")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Cần cài ffmpeg để áp dụng preset hậu kỳ âm thanh.")
+    temporary = path.with_name(f".{path.stem}.{uuid.uuid4().hex}.post{path.suffix}")
+    try:
+        completed = subprocess.run([ffmpeg, "-y", "-i", str(path), "-af", filters[preset],
+                                    "-c:a", "libmp3lame", str(temporary)],
+                                   capture_output=True, timeout=timeout, check=False)
+        if completed.returncode or not temporary.is_file() or not temporary.stat().st_size:
+            raise RuntimeError("ffmpeg không thể áp dụng preset hậu kỳ âm thanh.")
+        temporary.replace(path)
+        return _ensure_audio_file(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _merge_audio_paths(inputs: list[Path], output: Path, *, timeout: float = 180) -> Path:
+    """Concatenate provider chunks and remove temporary chunks when done."""
+    output = Path(output).expanduser().resolve()
+    paths = [_ensure_audio_file(Path(path)) for path in inputs]
+    if not paths:
+        raise RuntimeError("Không có đoạn audio để ghép.")
+    if len(paths) == 1:
+        paths[0].replace(output)
+        return _ensure_audio_file(output)
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Cần cài ffmpeg để ghép các đoạn voice.")
+    temporary = output.with_name(f".{output.stem}.{uuid.uuid4().hex}.concat{output.suffix}")
+    try:
+        args = [ffmpeg, "-y"]
+        for path in paths:
+            args.extend(["-i", str(path)])
+        labels = "".join(f"[{index}:a]" for index in range(len(paths)))
+        args.extend(["-filter_complex", f"{labels}concat=n={len(paths)}:v=0:a=1[out]",
+                     "-map", "[out]", "-c:a", "libmp3lame", str(temporary)])
+        completed = subprocess.run(args, capture_output=True, timeout=timeout, check=False)
+        if completed.returncode or not temporary.is_file() or not temporary.stat().st_size:
+            raise RuntimeError("ffmpeg không thể ghép các đoạn voice.")
+        temporary.replace(output)
+        return _ensure_audio_file(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+        for path in paths:
+            if path != output and path.name.startswith(f".{output.stem}."):
+                path.unlink(missing_ok=True)
+
+
+def _concat_audio_files(first: Path, second: Path, *, timeout: float = 180) -> Path:
+    """Join preview and continuation files into the second path; clean temp chunks."""
+    first, second = _ensure_audio_file(first), _ensure_audio_file(second)
+    if first == second:
+        return second
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Cần cài ffmpeg để ghép voice preview với phần còn lại.")
+    temporary = second.with_name(f".{second.stem}.{uuid.uuid4().hex}.concat{second.suffix}")
+    first_backup = first.with_name(f".{first.stem}.{uuid.uuid4().hex}.draft{first.suffix}") if first == second else None
+    same_file = first == second
+    try:
+        if same_file:
+            first.replace(first_backup)
+            first = first_backup
+        completed = subprocess.run([ffmpeg, "-y", "-i", str(first), "-i", str(second),
+                                    "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1[out]",
+                                    "-map", "[out]", "-c:a", "libmp3lame", str(temporary)],
+                                   capture_output=True, timeout=timeout, check=False)
+        if completed.returncode or not temporary.is_file() or not temporary.stat().st_size:
+            raise RuntimeError("ffmpeg không thể ghép voice preview với phần còn lại.")
+        temporary.replace(second)
+        return _ensure_audio_file(second)
+    finally:
+        temporary.unlink(missing_ok=True)
+        if same_file and first_backup is not None and first_backup.exists():
+            if second.exists():
+                first_backup.unlink(missing_ok=True)
+            else:
+                first_backup.replace(second)
+
+
 def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
                            tts_config: dict[str, Any] | None = None,
                            llm_call: Callable[..., dict[str, Any]] | None = None,
@@ -328,8 +467,8 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
         raise RuntimeError("Bước 1: URL API LLM không hợp lệ; cần http:// hoặc https://.")
 
     step = str(request.get("_step") or "all")
-    if step == "voice":
-        text = str(request.get("script_text") or "").strip()
+    if step in {"voice", "voice_preview"}:
+        text = sanitize_tts_text(str(request.get("script_text") or "").strip())
         if not text:
             report("tts", "failed")
             raise RuntimeError("Bước 2: chưa có kịch bản để xuất voice; chạy Bước 1 trước.")
@@ -394,7 +533,7 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
                 result = llm_call(endpoint, openai_payload, token) if llm_call else _request_json(endpoint, openai_payload, token, diagnostic_model=model)
                 return str(result["choices"][0]["message"]["content"]).strip()
 
-            text = call_llm(prompt)
+            text = sanitize_tts_text(call_llm(prompt))
             if not text:
                 raise ValueError("API LLM không trả về văn bản hợp lệ.")
             if step == "script":
@@ -407,11 +546,11 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
                         f"{MIN_CHAPTER_WORD_COUNT} từ theo cách đếm khoảng trắng. Bản nháp hiện có {word_count} từ. "
                         "Bổ sung diễn biến phụ có căn cứ trong brief, nhiều thoại có mục đích và chi tiết cụ thể "
                         "(hành động, vật thể, manh mối, phản ứng), xây thêm các bước chuyển cảnh và hệ quả; "
-                        "không lặp câu, không tóm tắt, không cắt ngắn nội dung đã có. Trả về toàn bộ chương, "
-                        "không giải thích. Lượt mở rộng " + str(attempt) + ".\n\n"
+                        "không lặp câu, không tóm tắt, không cắt ngắn nội dung đã có. Trả về toàn bộ chương dạng văn xuôi thuần, "
+                        "không dùng ký tự dấu sao (*) hay Markdown, không giải thích. Lượt mở rộng " + str(attempt) + ".\n\n"
                         "BRIEF BAN ĐẦU (dữ liệu):\n" + prompt + "\n\nBẢN NHÁP HIỆN TẠI (dữ liệu):\n" + text
                     )
-                    text = call_llm(expansion_prompt)
+                    text = sanitize_tts_text(call_llm(expansion_prompt))
                     if not text:
                         raise RuntimeError(f"Bước 1: API LLM trả về nội dung rỗng ở lượt mở rộng {attempt}.")
                     word_count = count_words(text)
@@ -434,126 +573,137 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
         report("script", "complete")
         if step == "script": return {"ok": True, "text": text, "script_text": text, "model": model, "script_only": True}
 
-    tts_mode = str((tts_config or {}).get("mode", "default"))
-    configured_tts = (tts_config or {}).get("provider")
+    settings = tts_config or {}
+    tts_mode = str(settings.get("mode", "vieneu"))
+    configured_tts = settings.get("provider")
+    preview_mode = step == "voice_preview"
+    append_audio_path = str(settings.get("append_audio_path") or "").strip()
     destination = Path(output_dir) if output_dir is not None else get_writable_data_dir() / "audio"
     try:
         destination.mkdir(parents=True, exist_ok=True)
     except OSError:
         report("tts", "failed")
         raise RuntimeError("Bước 2: không thể tạo thư mục lưu voice; kiểm tra quyền ghi hoặc dung lượng ổ đĩa.") from None
+    if tts_mode not in {"vieneu", "gtts", "custom"}:
+        report("tts", "failed")
+        raise RuntimeError("Bước 2: nguồn TTS không được hỗ trợ; chọn VieNeu-TTS, gTTS hoặc Endpoint riêng.")
+    if tts_mode == "custom" and not settings.get("provider"):
+        report("tts", "failed")
+        raise RuntimeError("Bước 2: Endpoint riêng chưa được cấu hình; lưu URL, model và secret_ref trước.")
 
     run_id = uuid.uuid4().hex
-    if tts_mode == "gtts":
-        report("tts", "running")
-        output = (destination / f"audio_preview_{run_id}.mp3").resolve()
-        try:
-            from src.backend.gtts_provider import synthesize_preview
-            synthesized = synthesize_preview(text, language=str((tts_config or {}).get("language") or "vi"), output_path=output)
-            output = _ensure_audio_file(output)
-            duration = _measure_audio_duration(output)
-            duration_measured = duration is not None
-        except Exception as exc:
-            report("tts", "failed")
-            message = str(exc)
-            if message.startswith("Bước 2:"): raise RuntimeError(message) from None
-            if isinstance(exc, OSError):
-                raise RuntimeError("Bước 2: không lưu được tệp MP3; kiểm tra quyền ghi và dung lượng ổ đĩa.") from None
-            raise RuntimeError("Bước 2: không tạo được voice bằng gTTS; kiểm tra thư viện, ngôn ngữ và mạng.") from None
-        report("tts", "complete")
-        return {"ok": True, "text": text, "audio_path": str(output), "duration_seconds": duration,
-                "duration_measured": duration_measured,
-                "model": model, "tts_model": "gTTS", "tts_source": "gtts", "tts_language": synthesized["language"]}
-
-    if tts_mode == "free":
-        report("tts", "running")
-        try:
-            run_destination = destination / f"voice_{run_id}"
-            run_destination.mkdir(parents=True, exist_ok=True)
-            audio, local_engine = _synthesize_free(text, request.get("voice"), output_dir=run_destination)
-            output = (run_destination / ("audio_preview.wav" if local_engine == "Windows SAPI" else "audio_preview.mp3")).resolve()
-            if not audio: raise RuntimeError("Engine TTS trả về dữ liệu voice rỗng.")
-            output.write_bytes(audio)
-            duration = _trim_audio_to_preview(output)
-            output = _ensure_audio_file(output)
-        except Exception as exc:
-            report("tts", "failed")
-            message = str(exc)
-            if isinstance(exc, RuntimeError): raise RuntimeError(f"Bước 2: TTS free không khả dụng: {message}") from None
-            raise RuntimeError("Bước 2: TTS free không khả dụng; cài edge-tts hoặc bật Windows SAPI.") from None
-        report("tts", "complete")
-        return {"ok": True, "text": text, "audio_path": str(output), "duration_seconds": duration, "model": model, "tts_model": local_engine, "tts_source": "free"}
-
-    tts_provider = configured_tts or (provider if provider.get("vendor") == "openai" or provider.get("source_type") == "third_party_gateway" else {})
-    tts_model = str((tts_config or {}).get("model") or "tts-1").strip()
-    tts_token = resolve_secret_ref((tts_provider.get("auth") or {}).get("secret_ref", ""))
-    if tts_token:
-        tts_token = str(tts_token).strip()
-    tts_base = _safe_api_url(str(tts_provider.get("base_url", "")))
-    if not tts_token or tts_token.startswith(("env:", "secretstore:")):
-        report("tts", "failed")
-        raise RuntimeError("Bước 2: chưa có nguồn TTS khả dụng. Cấu hình Voice/TTS riêng hoặc chọn GPT/Gateway hỗ trợ /audio/speech.")
-    if not tts_base:
-        report("tts", "failed")
-        raise RuntimeError("Bước 2: URL endpoint TTS không hợp lệ.")
-    tts_endpoint = _join_endpoint(tts_base, "/audio/speech")
-    report("tts", "running")
     output = (destination / f"audio_preview_{run_id}.mp3").resolve()
+    synthesis_text = text
+    duration = None
+    tts_model = ""
+    tts_language = None
+    report("tts", "running")
+    rendered_chunks: list[Path] = []
     try:
-        if speech_call:
-            audio = speech_call(text=text, token=tts_token, provider=tts_provider, voice=request.get("voice"))
-        else:
-            req = urllib.request.Request(tts_endpoint, data=json.dumps({"model": tts_model,
-                "voice": "alloy" if request.get("voice") == "Nam" else "nova", "input": text, "response_format": "mp3"}).encode("utf-8"),
-                headers={"Authorization": f"Bearer {tts_token}", "Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=120) as response: audio = response.read()
-        if not audio: raise ValueError
-        output.write_bytes(audio)
-        _ensure_audio_file(output)
-        duration = _trim_audio_to_preview(output)
+        if preview_mode:
+            from src.backend.vieneu_tts_provider import split_preview_text
+            synthesis_text, request_remainder = split_preview_text(sanitize_tts_text(str(request.get("script_text") or "")))
+            if not synthesis_text:
+                raise RuntimeError("Bước 2: không tìm thấy câu phù hợp để tạo voice preview.")
+            request = {**request, "_preview_remainder": request_remainder}
+        synthesis_chunks = _split_tts_chunks(synthesis_text)
+        if tts_mode == "vieneu":
+            from src.backend.vieneu_tts_provider import synthesize
+            rendered = []
+            for index, chunk in enumerate(synthesis_chunks):
+                chunk_path = output.with_name(f".{output.stem}.{index}.chunk.mp3")
+                synthesize(chunk, chunk_path, base_url=settings.get("base_url") or os.environ.get("VIENEU_BASE_URL", "http://localhost:8000"),
+                    model=settings.get("model", "vieneu-tts"), default_voice=settings.get("default_voice", ""),
+                    response_format="mp3", timeout=float(settings.get("timeout", 180)),
+                    voice_map=settings.get("voice_map", {}), postprocess_preset="")
+                rendered.append(chunk_path)
+                rendered_chunks.append(chunk_path)
+            output = _merge_audio_paths(rendered, output)
+            tts_model = "VieNeu-TTS"
+        elif tts_mode == "gtts":
+            from src.backend.gtts_provider import synthesize_preview
+            rendered = []
+            for index, chunk in enumerate(synthesis_chunks):
+                chunk_path = output.with_name(f".{output.stem}.{index}.chunk.mp3")
+                synthesized = synthesize_preview(chunk, language=str(settings.get("language") or "vi"), output_path=chunk_path)
+                rendered.append(chunk_path)
+                rendered_chunks.append(chunk_path)
+                tts_language = synthesized["language"]
+            output = _merge_audio_paths(rendered, output)
+            tts_model = "gTTS"
+        elif tts_mode == "custom":
+            tts_provider = configured_tts or (provider if provider.get("vendor") == "openai" or provider.get("source_type") == "third_party_gateway" else {})
+            tts_model = str(settings.get("model") or "tts-1").strip()
+            tts_token = resolve_secret_ref((tts_provider.get("auth") or {}).get("secret_ref", ""))
+            tts_token = str(tts_token or "").strip()
+            tts_base = _safe_api_url(str(tts_provider.get("base_url", "")))
+            if not tts_token or tts_token.startswith(("env:", "secretstore:")):
+                raise RuntimeError("Bước 2: Endpoint riêng chưa có API key/secret_ref hợp lệ.")
+            if not tts_base:
+                raise RuntimeError("Bước 2: URL endpoint TTS không hợp lệ.")
+            tts_endpoint = _join_endpoint(tts_base, "/audio/speech")
+            rendered = []
+            for index, chunk in enumerate(synthesis_chunks):
+                if speech_call:
+                    audio = speech_call(text=chunk, token=tts_token, provider=tts_provider, voice=request.get("voice"))
+                else:
+                    req = urllib.request.Request(tts_endpoint, data=json.dumps({"model": tts_model,
+                        "voice": "alloy" if request.get("voice") == "Nam" else "nova", "input": chunk, "response_format": "mp3"}).encode("utf-8"),
+                        headers={"Authorization": f"Bearer {tts_token}", "Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(req, timeout=120) as response: audio = response.read()
+                if not audio:
+                    raise RuntimeError("Bước 2: Endpoint riêng trả về audio rỗng.")
+                chunk_path = output.with_name(f".{output.stem}.{index}.chunk.mp3")
+                chunk_path.write_bytes(audio)
+                rendered.append(chunk_path)
+                rendered_chunks.append(chunk_path)
+            output = _merge_audio_paths(rendered, output)
         output = _ensure_audio_file(output)
+        append_path = Path(append_audio_path).expanduser().resolve() if append_audio_path else None
+        if append_path and append_path != output:
+            output = _concat_audio_files(append_path, output)
+        preset = str(settings.get("postprocess_preset") or "").strip()
+        if preset:
+            _apply_audio_postprocess(output, preset)
+        # Keep the approval preview until every continuation step, including
+        # post-processing, succeeded so a failed render can be retried.
+        if append_path and append_path != output:
+            append_path.unlink(missing_ok=True)
+        duration = _measure_audio_duration(output)
+        if preview_mode and duration is not None and not 24 <= duration <= 33:
+            _logger.warning("TTS preview duration outside expected range: %.2fs", duration)
     except Exception as exc:
         report("tts", "failed")
-        if isinstance(exc, RuntimeError): raise RuntimeError(f"Bước 2: {exc}") from None
-        if isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError):
-            raise RuntimeError("Bước 2: không lưu được tệp voice vào thư mục dữ liệu; kiểm tra quyền ghi hoặc dung lượng ổ đĩa.") from None
-        raise RuntimeError("Bước 2: không tạo được voice qua endpoint /audio/speech; kiểm tra URL, model và quyền TTS.") from None
-    report("tts", "complete")
-    return {"ok": True, "text": text, "audio_path": str(output), "duration_seconds": duration, "model": model, "tts_model": tts_model}
-
-
-def _synthesize_free(text: str, voice: str | None, *, output_dir: Path | None = None) -> tuple[bytes, str]:
-    """Synthesize speech locally using edge-tts when installed, then Windows SAPI."""
-    destination = output_dir or get_writable_data_dir() / "audio"
-    destination.mkdir(parents=True, exist_ok=True)
-    edge_cli = shutil.which("edge-tts")
-    if edge_cli:
-        output = destination / "audio_preview.mp3"
-        edge_voice = "vi-VN-NamMinhNeural" if voice == "Nam" else "vi-VN-HoaiMyNeural"
-        try:
-            completed = subprocess.run([edge_cli, "--voice", edge_voice, "--text", text, "--write-media", str(output)], capture_output=True, timeout=120, check=False)
-            if completed.returncode == 0 and output.exists() and output.stat().st_size: return output.read_bytes(), "edge-tts · " + edge_voice
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if os.name == "nt":
-        output = destination / "audio_preview.wav"
-        escaped_text = text.replace("'", "''")
-        escaped_path = str(output.resolve()).replace("'", "''")
-        escaped_voice = "David" if voice == "Nam" else "Zira"
-        script = ("Add-Type -AssemblyName System.Speech; "
-                  "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                  f"$v=$s.GetInstalledVoices() | Where-Object {{$_.VoiceInfo.Name -match '{escaped_voice}'}} | Select-Object -First 1; "
-                  "if ($v) {$s.SelectVoice($v.VoiceInfo.Name)}; "
-                  f"$s.SetOutputToWaveFile('{escaped_path}'); $s.Speak('{escaped_text}'); "
-                  "$s.SetOutputToNull(); $s.Dispose()")
-        powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
-        if powershell:
+        for temporary_chunk in rendered_chunks:
             try:
-                completed = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, timeout=120, check=False)
-                if completed.returncode == 0 and output.exists() and output.stat().st_size: return output.read_bytes(), "Windows SAPI"
-            except (OSError, subprocess.SubprocessError):
+                temporary_chunk.unlink(missing_ok=True)
+            except OSError:
                 pass
-    raise RuntimeError("Không tìm thấy edge-tts hoặc Windows SAPI khả dụng trên máy này.")
+        if isinstance(exc, RuntimeError):
+            message = str(exc)
+            if message.startswith("Bước 2:"):
+                raise RuntimeError(message) from None
+            raise RuntimeError(f"Bước 2: {tts_model or tts_mode} thất bại: {message}") from None
+        if isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError):
+            raise RuntimeError("Bước 2: không lưu được tệp voice; kiểm tra quyền ghi và dung lượng ổ đĩa.") from None
+        if tts_mode == "vieneu":
+            raise RuntimeError(f"Bước 2: VieNeu-TTS không khả dụng; kiểm tra server và API URL. ({type(exc).__name__})") from None
+        if tts_mode == "gtts":
+            message = str(exc)
+            if message.startswith("Bước 2:"): raise RuntimeError(message) from None
+            raise RuntimeError("Bước 2: gTTS không khả dụng; kiểm tra thư viện, ngôn ngữ và mạng.") from None
+        raise RuntimeError("Bước 2: Endpoint riêng /audio/speech không khả dụng; kiểm tra URL, model và quyền TTS.") from None
+    report("tts", "complete")
+    result = {"ok": True, "text": text, "audio_path": str(output), "duration_seconds": duration,
+              "model": model, "tts_model": tts_model, "tts_source": tts_mode}
+    if tts_language:
+        result["tts_language"] = tts_language
+    if preview_mode:
+        from src.backend.vieneu_tts_provider import split_preview_text
+        preview_text, remainder_text = split_preview_text(sanitize_tts_text(str(request.get("script_text") or "")))
+        result.update({"voice_preview": True, "preview_text": preview_text,
+                       "remainder_text": str(request.get("_preview_remainder") or remainder_text)})
+    return result
 
 
 def _measure_audio_duration(path: Path) -> float | None:
@@ -572,7 +722,7 @@ def _measure_audio_duration(path: Path) -> float | None:
 
 
 def _trim_audio_to_preview(path: Path) -> float | None:
-    """Trim to 30 seconds when ffmpeg is available; validate real WAV duration otherwise."""
+    """Legacy helper retained for compatibility; sentence-boundary preview uses _split_voice_preview."""
     path = Path(path).resolve()
     if not path.is_file() or path.stat().st_size <= 0:
         raise RuntimeError("Tệp voice đầu vào bị thiếu hoặc rỗng (0 byte).")

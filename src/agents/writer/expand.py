@@ -11,6 +11,7 @@ from ...backend.creative_support_service import (
     PACING_MODES_RULES,
     VOICE_SAMPLE,
     VOICE_SAMPLE_NOTE,
+    sanitize_tts_text,
 )
 
 EXPAND_ATTEMPTS_MAX = 3
@@ -102,6 +103,8 @@ def expand_chapter(
         expansion_context["_expansion_current_words"] = count
         try:
             candidate = expander(body, expansion_context, attempts)
+            if isinstance(candidate, str):
+                candidate = sanitize_tts_text(candidate)
             _validate_expansion(body, candidate)
         except Exception as exc:
             failure_reason = _safe_failure_reason(exc, attempts)

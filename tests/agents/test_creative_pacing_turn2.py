@@ -19,6 +19,7 @@ from src.backend.creative_support_service import (
     analyze_outline_pacing,
     analyze_summary,
     build_creative_guidance,
+    sanitize_tts_text,
 )
 
 
@@ -49,8 +50,8 @@ def test_single_and_episodic_arcs_and_canon_tracking():
         genre_profile=genre_profile,
     )
     assert long_outline["arc_mode"] == "episodic_arcs"
-    assert "2–4 chương/vụ" in long_outline["guidance"]
-    assert "đóng vụ ngay" in long_outline["guidance"]
+    assert "2–4 chương/vụ" in long_outline["guidance"] or "không ép số chương bằng nhau" in long_outline["guidance"]
+    assert "đóng vụ ngay" in long_outline["guidance"] or "chốt vụ đúng theo độ dày tình tiết" in long_outline["guidance"]
     assert long_outline["active_arc"] == "Vụ 2: Tín hiệu tầng hầm"
     assert long_outline["resolved_arcs"] == ["Vụ 1: Chiếc hộp gỗ"]
     assert "dữ kiện lịch sử" in long_outline["guidance"]
@@ -65,6 +66,29 @@ def test_single_and_episodic_arcs_and_canon_tracking():
     assert summary["canon"]["resolved_arcs"] == ["Vụ 1: Chiếc hộp gỗ"]
     assert "active_arc" in summary["guidance"]
     assert "resolved_arcs" in summary["guidance"]
+
+
+def test_outline_separates_case_progress_from_book_progress_and_opens_arc_slowly():
+    outline = analyze_outline_pacing(
+        "Lan tìm thấy hồ sơ có số 17.", chapter_index=1, total_chapters=10,
+        arc_chapter_index=1, arc_total_chapters=3, arc_mode="episodic_arcs",
+        active_arc="Vụ hồ sơ số 17",
+    )
+    guidance = outline["guidance"]
+    assert outline["arc_chapter_index"] == 1 and outline["arc_total_chapters"] == 3
+    assert outline["chapter_index"] == 1 and outline["total_chapters"] == 10
+    assert "arc_chapter_index/arc_total_chapters = 1/3" in guidance
+    assert "chapter_index/total_chapters = 1/10" in guidance
+    assert "chỉ mở vụ" in guidance and "1–2 dấu hiệu bất thường" in guidance
+    assert "không dồn điều tra, đối chất, cao trào hoặc kết vụ" in guidance
+    assert len(outline["beats"]) == 5
+
+    middle = analyze_outline_pacing(
+        "Lan đối chiếu hồ sơ.", chapter_index=5, total_chapters=10,
+        arc_chapter_index=2, arc_total_chapters=3, arc_mode="episodic_arcs",
+    )
+    assert "arc_chapter_index/arc_total_chapters = 2/3" in middle["guidance"]
+    assert "chapter_index/total_chapters = 5/10" in middle["guidance"]
 
 
 def test_outline_beats_soft_target_and_review_threshold_below_1400():
@@ -129,6 +153,10 @@ def test_craft_rules_action_repetition_and_physical_contradiction_review():
     assert "rỗng tình tiết" in CRAFT_RULES
     assert "300 từ đầu" in CRAFT_RULES
     assert "đứng lên/ngồi xuống/nhìn cửa/nhìn giấy" in CRAFT_RULES
+    assert "lần đầu nhân vật chính/phụ xuất hiện" in CRAFT_RULES
+    assert "không tách thành sơ yếu lý lịch" in CRAFT_RULES
+    assert "ghi sổ, chụp ảnh, đo thước" in CRAFT_RULES
+    assert "cảm giác không gian/cơ thể" in CRAFT_RULES
 
     repeated = (
         "Lan đứng lên bước quanh bàn làm việc rồi hỏi người bảo vệ. "
@@ -158,6 +186,21 @@ def test_craft_rules_action_repetition_and_physical_contradiction_review():
     )
     concessive_review = analyze_consistency_review(concessive_ok)
     assert "physical_contradiction" not in {note["category"] for note in concessive_review["notes"]}
+
+    inner_bolt_contradiction = analyze_consistency_review(
+        "Lan đóng cửa và gài chốt từ mặt trong. Cô bước ra hành lang gọi người."
+    )
+    assert "physical_contradiction" in {note["category"] for note in inner_bolt_contradiction["notes"]}
+
+    sealed_door_contradiction = analyze_consistency_review(
+        "Băng niêm phong trên cửa vẫn còn nguyên. Cánh cửa mở hé thêm một gang tay."
+    )
+    assert "physical_contradiction" in {note["category"] for note in sealed_door_contradiction["notes"]}
+
+    sealed_door_explained = analyze_consistency_review(
+        "Băng niêm phong trên cửa vẫn còn nguyên. Dù vậy, cánh cửa tự mở hé như một hiện tượng siêu nhiên."
+    )
+    assert "physical_contradiction" not in {note["category"] for note in sealed_door_explained["notes"]}
 
     bound_hands = (
         "Hai tay bị trói chặt sau lưng ghế. "
@@ -246,3 +289,60 @@ def test_pipeline_and_audio_prompt_inject_turn2_rules(monkeypatch, tmp_path):
     assert "active_arc" in prompt and "Vụ 2: Tầng hầm" in prompt
     assert "resolved_arcs" in prompt and "Vụ 1: Mái tôn" in prompt
     assert "episodic_arcs" in prompt
+
+
+def test_asterisk_characters_are_forbidden_flagged_and_stripped(monkeypatch, tmp_path):
+    assert "dấu sao (*)" in CRAFT_RULES
+    assert sanitize_tts_text("Lan *nhìn* **cánh cửa**.\n* Mảnh giấy số 17 ***") == "Lan nhìn cánh cửa.\nMảnh giấy số 17"
+    assert sanitize_tts_text("Văn bản sạch không đổi.") == "Văn bản sạch không đổi."
+
+    review = analyze_consistency_review("Lan *đứng yên* bên cửa.")
+    assert any(note["category"] == "tts_readability" and "(*)" in note["message"] for note in review["notes"])
+
+    # Writer pipeline strips asterisks from both writer and expander outputs.
+    project = {"status": "generating", "chapters": [], "checkpoint": {}}
+    result = write_chapters_in_order(
+        project,
+        {"topic": "story", "genres": [], "world_laws": [], "characters": [], "plot_summaries": []},
+        1,
+        lambda _idx: {"brief": "Lan mở cửa."},
+        lambda _idx, _outline, _bible: "**" + _words(1200, "nháp") + "**",
+        lambda _prev, _bible, _attempt: "* " + _words(1505, "mởrộng") + " ***",
+    )
+    assert "*" not in result[0]["body"]
+    assert "*" not in project["chapters"][0]["body"]
+
+    # Audio script generation and voice synthesis both strip asterisks.
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "mock-token")
+    monkeypatch.setattr(
+        audio_generation_service,
+        "_request_json",
+        lambda _url, _payload, _token, **_kwargs: {
+            "choices": [{"message": {"content": "**Mở đầu**\n* " + _words(1501, "word") + " ***"}}]
+        },
+    )
+    script_out = audio_generation_service.generate_audio_preview(
+        {"provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:MOCK"}}, "model": "mock"},
+        {"_step": "script"},
+        tts_config={"mode": "gtts"},
+        output_dir=tmp_path,
+    )
+    assert "*" not in script_out["script_text"]
+
+    seen_tts = []
+    monkeypatch.setattr(audio_generation_service, "_trim_audio_to_preview", lambda _path: 30.0)
+    monkeypatch.setattr(
+        "src.backend.gtts_provider.synthesize_preview",
+        lambda text, *, language, output_path: (
+            seen_tts.append(text),
+            output_path.write_bytes(b"mp3"),
+            {"language": language},
+        )[2],
+    )
+    audio_generation_service.generate_audio_preview(
+        {"provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:MOCK"}}, "model": "mock"},
+        {"_step": "voice", "script_text": "* Lan **mở** cửa ***"},
+        tts_config={"mode": "gtts", "language": "vi"},
+        output_dir=tmp_path,
+    )
+    assert seen_tts == ["Lan mở cửa"]

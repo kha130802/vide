@@ -53,12 +53,24 @@ GENRE_VOICE_SAMPLE_NOTE = (
 )
 
 # Shared writing rules are plain prompt text and remain provider-neutral.
+PHYSICAL_CONTINUITY_RULES = (
+    "RÀ SOÁT LOGIC VẬT LÝ LIỀN KỀ: kiểm tra ai đang ở phía nào của cửa/chốt và trạng thái khóa, "
+    "niêm phong giữa các câu kế tiếp; người gài chốt từ mặt trong không thể ra hành lang nếu chưa mở/tháo chốt "
+    "(trừ khi văn bản báo hiệu rõ điều siêu nhiên). Băng niêm phong còn nguyên thì cửa không thể mở hé trước khi "
+    "băng bị cắt/đứt. Vật chứng đã xác định ở phòng A không thể tự xuất hiện ở phòng B nếu chưa có hành động di chuyển "
+    "hoặc lời giải thích rõ. Chỉ ghi lỗi khi có câu chữ làm bằng chứng, không suy đoán."
+)
+
 CRAFT_RULES = """CRAFT — KỸ THUẬT KỂ CHUYỆN VIDEO/AUDIO
 - Thể hiện cảm xúc, động cơ và trở ngại qua hành động, thoại và hình ảnh cụ thể; hạn chế gọi tên cảm xúc thay cho diễn biến.
 - Cứ khoảng 200–300 từ cần có hành động, phát hiện hoặc thay đổi tình huống mới; không kéo dài cảnh tĩnh chỉ để đủ số từ.
 - Cấm viết chương rỗng tình tiết (“chưa có chuyện gì xảy ra”, độc thoại suông không kèm hành động hoặc hệ quả).
 - Trong 300 từ đầu bắt buộc có ít nhất 1 sự cố, vật chứng cụ thể (tên/số/nội dung rõ) hoặc nhân vật phụ tạo xung đột.
+- Ở lần đầu nhân vật chính/phụ xuất hiện (đặc biệt Chương 1), lồng tự nhiên 1–2 câu giới thiệu vai trò/chức danh cùng một chi tiết thói quen, trạng thái mệt mỏi hoặc xung đột ngầm; gắn vào hành động/thoại, không tách thành sơ yếu lý lịch.
+- Không lặp dày đặc thao tác kiểu biên bản như ghi sổ, chụp ảnh, đo thước trong cùng chương; xen chi tiết cảm giác không gian/cơ thể hoặc đối thoại ngắn để nhịp audio tự nhiên.
 - Cấm lặp lại cùng chuỗi động tác (đứng lên/ngồi xuống/nhìn cửa/nhìn giấy) quá 1 lần trong 1 cảnh.
+- Giữ logic vị trí và trạng thái vật lý giữa các câu liền kề: người đã gài chốt từ mặt trong không thể bước ra hành lang nếu chưa mở/tháo chốt hoặc có giải thích siêu nhiên; băng niêm phong còn nguyên không thể bị mở hé trước khi bị cắt/đứt; vật chứng đã để tại phòng A không tự xuất hiện ở phòng B nếu chưa có hành động di chuyển hoặc lý giải rõ ràng.
+- Không dùng ký tự dấu sao (*) hay định dạng Markdown (*in nghiêng*, **in đậm**, danh sách dấu *) trong văn xuôi vì TTS sẽ đọc ra ký tự.
 - Đạo cụ, manh mối, mục tiêu và chữ xuất hiện trong truyện phải được gọi tên/nêu nội dung cụ thể; không viết né như “thứ cần tìm”, “vài từ ngắn ngủi”, “một dòng chữ” nếu chưa trích nội dung.
 - Tối ưu TTS: xen câu tả với câu ngắn dưới 10–12 từ ở đoạn căng thẳng, giật mình hoặc đối thoại; tránh câu quá 35–40 từ."""
 
@@ -100,6 +112,15 @@ CREATIVE_AGENT_METADATA: dict[str, dict[str, Any]] = {
 }
 
 
+def sanitize_tts_text(text: str) -> str:
+    """Strip asterisk characters that TTS engines read aloud."""
+    if not isinstance(text, str) or "*" not in text:
+        return text
+    cleaned = re.sub(r"(?m)^[ \t]*\*+[ \t]+", "", text)
+    cleaned = cleaned.replace("*", "")
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
 def _clean(value: Any, limit: int = MAX_BRIEF_CHARACTERS) -> str:
     return " ".join(str(value or "").split())[:limit]
 
@@ -135,8 +156,27 @@ def _resolve_arc_mode(chapter_count: Any = None, arc_mode: Any = None) -> str:
     return "single_arc"
 
 
-def _build_chapter_beats(anchor: str, target_chapter: int, mode: str) -> list[dict[str, Any]]:
+def _build_chapter_beats(anchor: str, target_chapter: int, mode: str, *, opening_arc: bool = False) -> list[dict[str, Any]]:
     beat_words = f"{BEAT_TARGET_WORD_MIN}–{BEAT_TARGET_WORD_MAX}"
+    if mode == "episodic_arcs" and opening_arc:
+        opening_beats = [
+            ("Mở vụ & neo nhân vật", "Mở tại chi tiết đã có; giới thiệu vai trò nhân vật bằng hành động, không kể lý lịch."),
+            ("Sự cố đầu tiên", "Cho một sự cố cụ thể làm xáo trộn công việc thường ngày; chưa giải thích hết nguyên nhân."),
+            ("Dấu hiệu bất thường thứ nhất", "Gieo một dấu hiệu có thể quan sát được, chưa biến nó thành lời giải."),
+            ("Phản ứng & quan hệ", "Cho nhân vật phản ứng hoặc trao đổi ngắn; chỉ hé thêm tối đa một dấu hiệu bất thường nữa."),
+            ("Móc mở điều tra", "Kết ở câu hỏi, lựa chọn hoặc hệ quả nhỏ mở đường cho chương sau; chưa đối chất/cao trào/khép vụ."),
+        ]
+        return [
+            {
+                "index": index,
+                "label": label,
+                "pacing_label": ("chậm" if index <= 2 else "vừa" if index <= 4 else "lắng"),
+                "pacing_mode": "opening_investigation",
+                "target_words": beat_words,
+                "goal": goal,
+            }
+            for index, (label, goal) in enumerate(opening_beats, start=1)
+        ]
     base_beats: list[dict[str, Any]] = [
         {
             "index": 1,
@@ -211,23 +251,36 @@ def _build_chapter_beats(anchor: str, target_chapter: int, mode: str) -> list[di
 
 def analyze_outline_pacing(brief: Any, *, scene: Any = "", story_bible: Any = None,
                            chapter_index: Any = 1, genre_profile: Any = None,
-                           chapter_count: Any = None, arc_mode: Any = None,
-                           active_arc: Any = None, resolved_arcs: Any = None) -> dict[str, Any]:
-    """Return structured 5–6 beat pacing plan and arc guidance for the upcoming chapter."""
+                           chapter_count: Any = None, total_chapters: Any = None,
+                           arc_chapter_index: Any = None, arc_total_chapters: Any = None,
+                           arc_mode: Any = None, active_arc: Any = None,
+                           resolved_arcs: Any = None) -> dict[str, Any]:
+    """Return structured 5–6 beat pacing plan and separate arc/book progress."""
     text = _clean(brief)
     scene_text = _clean(scene, 500)
     source = " ".join(part for part in (text, scene_text) if part)
     sentences = _sentences(source)
     anchor = sentences[0][:180] if sentences else "xung đột hoặc hình ảnh then chốt trong brief"
-    try:
-        target_chapter = max(1, int(chapter_index))
-    except (TypeError, ValueError):
-        target_chapter = 1
 
-    resolved_mode = _resolve_arc_mode(chapter_count=chapter_count, arc_mode=arc_mode)
+    def positive_int(value: Any, fallback: int | None = None) -> int | None:
+        try:
+            parsed = int(value)
+            return parsed if parsed > 0 else fallback
+        except (TypeError, ValueError):
+            return fallback
+
+    target_chapter = positive_int(chapter_index, 1) or 1
+    book_total = positive_int(total_chapters, positive_int(chapter_count))
+    resolved_mode = _resolve_arc_mode(chapter_count=book_total, arc_mode=arc_mode)
+    arc_index = positive_int(arc_chapter_index)
+    arc_total = positive_int(arc_total_chapters)
+    if resolved_mode == "single_arc":
+        arc_index = arc_index or target_chapter
+        arc_total = arc_total or book_total
     active_arc_text = _clean(active_arc, 240)
     resolved_list = _normalize_resolved_arcs(resolved_arcs)
-    beats = _build_chapter_beats(anchor, target_chapter, resolved_mode)
+    is_arc_opening = resolved_mode == "episodic_arcs" and arc_index == 1
+    beats = _build_chapter_beats(anchor, target_chapter, resolved_mode, opening_arc=is_arc_opening)
 
     # The beats are directions, not new canonical facts; the writer is told to
     # ground each decision in the provided brief and optional bible.
@@ -236,10 +289,14 @@ def analyze_outline_pacing(brief: Any, *, scene: Any = "", story_bible: Any = No
         "để câu hỏi của cảnh hiện ra qua hành động, tránh kể lể bối cảnh."
     )
     climax = (
+        "Đây là chương mở vụ: chưa dồn điều tra, đối chất, cao trào hay khép vụ; chỉ tạo một hệ quả nhỏ có căn cứ."
+        if is_arc_opening else
         f"Ở chương {target_chapter}, đưa mâu thuẫn hiện có tới một lựa chọn hoặc hệ quả nhìn thấy được; "
         "không thêm manh mối, đạo cụ hay biến cố ngoài brief/story bible."
     )
     cliffhanger = (
+        "Dừng ở câu hỏi, lựa chọn hoặc hệ quả nhỏ mở điều tra; không kết luận vụ hay hé quá một mảnh tuyến chính."
+        if is_arc_opening else
         "Dừng ở hệ quả, câu hỏi hoặc lựa chọn cụ thể còn bỏ ngỏ, có căn cứ trong mạch truyện; "
         "không tạo nhân vật hay biến cố mới để gây sốc."
     )
@@ -247,7 +304,13 @@ def analyze_outline_pacing(brief: Any, *, scene: Any = "", story_bible: Any = No
         f"Beat {beat['index']} ({beat['label']}) [nhịp: {beat['pacing_label']} | ~{beat['target_words']} chữ]: {beat['goal']}"
         for beat in beats
     ]
+    book_progress = f"{target_chapter}/{book_total}" if book_total is not None else f"{target_chapter}/chưa rõ"
+    arc_progress = f"{arc_index}/{arc_total}" if arc_index is not None and arc_total is not None else (
+        f"{arc_index}/chưa rõ" if arc_index is not None else "chưa rõ/chưa rõ"
+    )
     cues = [
+        f"Tiến độ VỤ hiện tại: arc_chapter_index/arc_total_chapters = {arc_progress}; chỉ số này điều khiển nhịp và việc chốt đúng vụ.",
+        f"Tiến độ CẢ BỘ: chapter_index/total_chapters = {book_progress}; chỉ số này chỉ điều khiển sợi bí ẩn xuyên suốt.",
         f"Mở đầu: {opening_hook}",
         f"Cao trào: {climax}",
         f"Kết nối: {cliffhanger}",
@@ -261,9 +324,11 @@ def analyze_outline_pacing(brief: Any, *, scene: Any = "", story_bible: Any = No
     ]
     if resolved_mode == "episodic_arcs":
         cues.append(
-            "Chế độ cấu trúc: episodic_arcs — chia co giãn linh hoạt (thường 2–4 chương/vụ theo độ dày tình tiết, "
-            "không ép số chương bằng nhau). Mỗi chương bắt buộc có ít nhất 1 manh mối mới, cuộc đối chất hoặc bước ngoặt; "
-            "hết chất liệu đẩy cao trào thì đóng vụ ngay, cấm bôi tình tiết lặp."
+            "Chế độ cấu trúc: episodic_arcs — chia co giãn linh hoạt theo tình tiết, không ép số chương bằng nhau. "
+            "Dùng arc_chapter_index/arc_total_chapters để ghìm cương và chốt vụ; dùng chapter_index/total_chapters riêng "
+            "cho bí ẩn xuyên suốt. Khi arc_chapter_index=1, chỉ mở vụ, neo nhân vật và gieo 1–2 dấu hiệu bất thường; "
+            "không dồn điều tra, đối chất, cao trào hoặc kết vụ vào chương này. Ở chương sau hãy tiến triển theo bằng chứng. "
+            "Khi vụ kết thúc, chỉ hé một mảnh nhỏ của tuyến chính; chốt vụ đúng theo độ dày tình tiết, không kéo lê."
         )
     else:
         cues.append(
@@ -302,6 +367,9 @@ def analyze_outline_pacing(brief: Any, *, scene: Any = "", story_bible: Any = No
         "climax": climax,
         "cliffhanger": cliffhanger,
         "chapter_index": target_chapter,
+        "total_chapters": book_total,
+        "arc_chapter_index": arc_index,
+        "arc_total_chapters": arc_total,
         "arc_mode": resolved_mode,
         "active_arc": active_arc_text,
         "resolved_arcs": resolved_list,
@@ -386,7 +454,9 @@ _LOCKED_DOOR_PATTERN = re.compile(
     r"(?:cửa\s+(?:đã\s+|vẫn\s+|bị\s+)?(?:khóa|khóa chặt|chốt chặt)|"
     r"tay nắm\s+(?:cửa\s+)?(?:vẫn\s+)?không\s+(?:xoay|nhúc nhích|mở)|"
     r"không\s+(?:mở|xoay|kéo)\s+được\s+(?:cửa|tay nắm|chốt|khóa)|"
-    r"ổ khóa\s+(?:bị\s+)?kẹt)",
+    r"ổ khóa\s+(?:bị\s+)?kẹt|"
+    r"(?:đã\s+)?(?:đóng|khép)\s+(?:chặt\s+)?cửa.{0,50}(?:gài|cài|chốt)\s+(?:then|chốt).{0,35}(?:mặt trong|phía trong)|"
+    r"(?:gài|cài|đóng)\s+(?:then|chốt).{0,35}(?:từ\s+)?(?:mặt trong|phía trong))",
     flags=re.IGNORECASE,
 )
 _DOOR_UNLOCK_PATTERN = re.compile(
@@ -395,7 +465,7 @@ _DOOR_UNLOCK_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 _DOOR_EXIT_PATTERN = re.compile(
-    r"(?:bước\s+ra\s+ngoài|đi\s+ra\s+ngoài|chạy\s+ra\s+ngoài|thoát\s+ra\s+ngoài|"
+    r"(?:bước\s+ra\s+(?:ngoài|hành\s+lang)|đi\s+ra\s+(?:ngoài|hành\s+lang)|chạy\s+ra\s+(?:ngoài|hành\s+lang)|thoát\s+ra\s+ngoài|"
     r"ra\s+khỏi\s+(?:phòng|căn phòng|nhà|hành lang)|bước\s+qua\s+(?:cánh\s+)?cửa|"
     r"đi\s+qua\s+(?:cánh\s+)?cửa|mở\s+cửa\s+(?:và\s+)?bước\s+ra)",
     flags=re.IGNORECASE,
@@ -412,7 +482,16 @@ _FREE_HANDS_ACTION_PATTERN = re.compile(
     r"(?:cầm\s+(?:dao|chìa|đèn|điện thoại|súng|bút)|rút\s+(?:chìa|điện thoại|dao)|bấm\s+điện thoại|mở\s+(?:cửa|tủ|hộp))",
     flags=re.IGNORECASE,
 )
-_CONCESSIVE_PATTERN = re.compile(r"\b(?:dù|mặc dù|dẫu|bất chấp|tự bật)\b", flags=re.IGNORECASE)
+_CONCESSIVE_PATTERN = re.compile(r"\b(?:dù|mặc dù|dẫu|bất chấp|tự bật|ảo ảnh|siêu nhiên)\b", flags=re.IGNORECASE)
+_INTACT_SEAL_PATTERN = re.compile(
+    r"(?:băng\s+niêm\s+phong|niêm\s+phong|dấu\s+niêm\s+phong).{0,35}(?:còn\s+nguyên|nguyên\s+vẹn|chưa\s+(?:rách|đứt|bị\s+cắt))",
+    flags=re.IGNORECASE,
+)
+_BROKEN_SEAL_PATTERN = re.compile(
+    r"(?:băng\s+niêm\s+phong|niêm\s+phong|dấu\s+niêm\s+phong).{0,30}(?:bị\s+cắt|đứt|rách|bong|phá)|(?:cắt|xé|phá)\s+(?:băng\s+)?niêm\s+phong",
+    flags=re.IGNORECASE,
+)
+_OPEN_DOOR_PATTERN = re.compile(r"(?:cửa|cánh\s+cửa).{0,25}(?:mở\s+hé|hé\s+mở|bật\s+mở|mở\s+ra)", flags=re.IGNORECASE)
 
 
 def _check_physical_contradictions(sentences: list[str]) -> list[dict[str, str]]:
@@ -431,12 +510,23 @@ def _check_physical_contradictions(sentences: list[str]) -> list[dict[str, str]]
                 if _DOOR_EXIT_PATTERN.search(following) and not _CONCESSIVE_PATTERN.search(following):
                     findings.append(_review_note(
                         "physical_contradiction",
-                        "Mâu thuẫn hành động vật lý liền kề: câu trước mô tả cửa đang khóa/tay nắm không xoay nhưng câu sau lại bước qua/ra ngoài khi chưa mở khóa.",
+                        "Mâu thuẫn hành động vật lý liền kề: cửa/chốt đang đóng từ phía trong nhưng câu sau lại ra hành lang khi chưa mở/tháo chốt hoặc nêu rõ ngoại lệ.",
                         f"{current} {following}",
                     ))
                     break
             if unlocked:
                 continue
+        if _INTACT_SEAL_PATTERN.search(current):
+            for following in window:
+                if _BROKEN_SEAL_PATTERN.search(following):
+                    break
+                if _OPEN_DOOR_PATTERN.search(following) and not _CONCESSIVE_PATTERN.search(following):
+                    findings.append(_review_note(
+                        "physical_contradiction",
+                        "Mâu thuẫn vật lý liền kề: băng niêm phong còn nguyên nhưng cửa mở hé trước khi có hành động làm đứt/cắt niêm phong.",
+                        f"{current} {following}",
+                    ))
+                    break
         if _BOUND_HANDS_PATTERN.search(current):
             for following in window:
                 if _UNBOUND_HANDS_PATTERN.search(following):
@@ -534,6 +624,15 @@ def analyze_consistency_review(draft: Any, *, summary: Any = "", story_bible: An
                 "meta_leak", f"Lộ nhãn meta/cấu trúc “{label}”; chuyển ý thành hành động hoặc thoại tự nhiên.", evidence,
             ))
 
+    star_match = re.search(r"\*", text)
+    if star_match:
+        evidence = text[max(0, star_match.start() - 40):min(len(text), star_match.end() + 60)]
+        notes.append(_review_note(
+            "tts_readability",
+            "Phát hiện ký tự dấu sao (*) trong bản nháp; cần loại bỏ vì TTS sẽ đọc ra thành tiếng.",
+            evidence,
+        ))
+
     lowered_text = text.casefold()
     for motif in _SENSORY_MOTIFS:
         matches = list(re.finditer(re.escape(motif), lowered_text))
@@ -565,7 +664,8 @@ def analyze_consistency_review(draft: Any, *, summary: Any = "", story_bible: An
             else:
                 previous_start = match.start()
 
-    notes.extend(_check_physical_contradictions(sentences))
+    physical_findings = _check_physical_contradictions(sentences)
+    notes.extend(physical_findings)
 
     for pattern in _VAGUE_DETAIL_PATTERNS:
         for match in re.finditer(pattern, text, flags=re.IGNORECASE):
@@ -634,6 +734,9 @@ def analyze_consistency_review(draft: Any, *, summary: Any = "", story_bible: An
         cues = [f"{note['category']}: {note['message']}" for note in notes]
     else:
         cues = ["Không phát hiện lỗi lặp câu, câu quá dài hoặc xung đột tính cách rõ ràng bằng các kiểm tra bảo thủ."]
+    cues.append(PHYSICAL_CONTINUITY_RULES)
+    if physical_findings:
+        cues.append("Đã phát hiện dấu hiệu mâu thuẫn vật lý liền kề; xem evidence trong notes.")
     # Offer low-impact cuts only when a sentence repeats or adds no event-like
     # information beyond a short transition; do not mutate the submitted draft.
     for sentence in sentences:
@@ -755,16 +858,20 @@ def build_creative_guidance(brief: Any, *, outline_enabled: bool = True, context
                             scene: Any = "", emotion: Any = "", draft: Any = None,
                             summary: Any = "", story_bible: Any = None,
                             chapter_index: Any = 1, genre_profile: Any = None,
-                            chapter_count: Any = None, arc_mode: Any = None,
-                            active_arc: Any = None, resolved_arcs: Any = None,
+                            chapter_count: Any = None, total_chapters: Any = None,
+                            arc_chapter_index: Any = None, arc_total_chapters: Any = None,
+                            arc_mode: Any = None, active_arc: Any = None, resolved_arcs: Any = None,
                             planned_beats: Any = None, delivered_beats: Any = None) -> dict[str, Any]:
     """Run enabled pure helpers in pipeline order; never persist or call a model."""
     agents: list[dict[str, Any]] = []
     if outline_enabled:
         agents.append(analyze_outline_pacing(brief, scene=scene, story_bible=story_bible,
                                              chapter_index=chapter_index, genre_profile=genre_profile,
-                                             chapter_count=chapter_count, arc_mode=arc_mode,
-                                             active_arc=active_arc, resolved_arcs=resolved_arcs))
+                                             chapter_count=chapter_count, total_chapters=total_chapters,
+                                             arc_chapter_index=arc_chapter_index,
+                                             arc_total_chapters=arc_total_chapters,
+                                             arc_mode=arc_mode, active_arc=active_arc,
+                                             resolved_arcs=resolved_arcs))
     if context_enabled:
         agents.append(analyze_context(brief, genre=genre, scene=scene))
     if psychology_enabled:

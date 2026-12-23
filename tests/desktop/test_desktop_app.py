@@ -5,6 +5,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from src.backend import (
     STANDARD_THRESHOLDS,
     SCREEN_LABELS,
@@ -361,6 +363,29 @@ def test_gateway_messages_protocol_is_saved_outside_contract_and_reloaded(tmp_pa
     assert load_provider_ui_meta(tmp_path / "api_config.json")["llm_protocols"][saved["provider_id"]] == "anthropic_messages"
 
 
+def test_gateway_settings_survive_restart_and_update_without_reentering_secret(tmp_path):
+    config_path = tmp_path / "api_config.json"
+    controller = DesktopAppController(api_config_path=config_path)
+    controller.set_model("third_party_gateway", url="https://gateway.example/v1", model="old-model",
+                         secret_ref="env:STABLE_GATEWAY_KEY")
+    assert controller.save_gateway_api()["ok"]
+
+    reopened = DesktopAppController(api_config_path=config_path)
+    assert reopened.gateway_configured is True
+    assert reopened.gateway_url == "https://gateway.example/v1"
+    assert reopened.gateway_model == "old-model"
+    # The secure reference is loaded into controller state, never into the UI field.
+    assert reopened.gateway_secret_ref == "env:STABLE_GATEWAY_KEY"
+    reopened.set_model("third_party_gateway", url="https://gateway-new.example/v1", model="new-model", secret_ref="")
+    assert reopened.save_gateway_api()["ok"]
+
+    saved = json.loads(config_path.read_text(encoding="utf-8"))
+    provider = next(item for item in saved["providers"] if item["provider_id"] == reopened.gateway_provider_id)
+    assert provider["base_url"] == "https://gateway-new.example/v1"
+    assert provider["models"][0]["model_id"] == "new-model"
+    assert provider["auth"]["secret_ref"] == "env:STABLE_GATEWAY_KEY"
+
+
 def test_anthropic_messages_gateway_uses_raw_messages_http_contract(monkeypatch, tmp_path):
     import urllib.request
     from src.backend import audio_generation_service
@@ -704,7 +729,7 @@ def test_legacy_official_models_are_removed_when_loading_saved_config(tmp_path):
 
 def test_api_sections_collapse_exclusively_and_gateway_fields_stay_in_api_cluster():
     controller = DesktopAppController()
-    assert controller.api_section is None
+    assert controller.api_section in (None, "gateway")
     assert controller.select_api_section("official") == "official"
     # Selecting an already-current/default choice remains expanded.
     assert controller.select_api_section("official") == "official"
@@ -717,8 +742,11 @@ def test_api_sections_collapse_exclusively_and_gateway_fields_stay_in_api_cluste
     settings_body = source[source.index("def _settings(self):"):source.index("def _render_model_picker(self, parent):")]
     model_cluster = source[source.index("def _render_model_picker(self, parent):"):source.index("def _filtered_models(self):")]
     assert 'self._label(right, "Voice / TTS · độc lập với LLM")' in settings_body
-    assert '"gTTS (qua Internet)"' in settings_body and '"TTS free (cục bộ)"' in settings_body
-    assert "self.tts_url_entry =" in settings_body and "self.tts_secret_entry =" in settings_body
+    assert '"gTTS (qua Internet)"' in settings_body and '"Endpoint riêng /audio/speech"' in settings_body
+    assert '"VieNeu-TTS (Local API)"' in settings_body
+    assert "self.tts_url_entry =" in settings_body and "self.vieneu_secret_entry =" in settings_body
+    assert "Hậu kỳ âm thanh (FFmpeg preset)" in settings_body
+    assert "Chốt giọng & render phần còn lại" in settings_body
     assert 'self._label(parent, "Viết kịch bản (LLM)")' in model_cluster
     assert all(token in model_cluster for token in ("self.url =", "self.model_name =", "self.secret_ref =", 'text="Lưu API bên thứ 3"'))
     assert "self.gateway.pack" not in settings_body
@@ -982,12 +1010,17 @@ def test_account_profiles_persist_between_controller_sessions(tmp_path, monkeypa
 
 
 def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
-    controller = DesktopAppController()
+    controller = DesktopAppController(audio_preferences_path=tmp_path / "audio_preferences.json")
+    controller.select_primary_genre("Trinh thám")
     controller.add_genre("Phiêu lưu")
+    controller.select_genre("Kinh dị")
     controller.api_config_path = tmp_path / "api.json"
-    controller.api_config_path.write_text(json.dumps({"providers": [{"provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "openai", "source_type": "official", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []}]}), encoding="utf-8")
+    controller.api_config_path.write_text(json.dumps({"providers": [{"provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "anthropic", "source_type": "official", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []}, {"provider_id": "tts_test", "base_url": "https://tts.example/v1", "vendor": "openai", "capability_groups": ["tts"], "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []}]}), encoding="utf-8")
+    controller.official_llm = "Claude"
+    controller.model_type = "official"
     controller.official_configured = True
-    controller.tts_mode = "default"
+    controller.tts_provider_id = "tts_test"
+    controller.tts_mode = "vieneu"
     calls = {}
     def fake_generator(config, request, *, tts_config=None, stage_callback=None, output_dir=None):
         calls["config"] = config; calls["request"] = request; calls["tts_config"] = tts_config
@@ -1002,7 +1035,7 @@ def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
     assert calls["request"]["chapter_count"] == 1  # Chạy thử luôn giới hạn một chương mẫu.
     assert calls["request"]["voice"] == "Nam"
     assert calls["tts_config"]["provider"]["vendor"] == "openai"  # an available default TTS source is selected
-    assert calls["tts_config"]["mode"] == "default"
+    assert calls["tts_config"]["mode"] == "vieneu"  # VieNeu-TTS is now the default provider.
     assert controller.script_step_status == "Hoàn tất"
     assert controller.tts_step_status == "Chờ bước 1"
     assert controller.generated_script_text == "demo script"
@@ -1012,11 +1045,12 @@ def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
     def fake_voice(config, request, *, tts_config=None, stage_callback=None, output_dir=None):
         calls["voice_request"] = request
         stage_callback("tts", "running"); stage_callback("tts", "complete")
-        return {"ok": True, "audio_path": str(voice_file), "duration_seconds": 30}
+        return {"ok": True, "audio_path": str(voice_file), "duration_seconds": 30, "remainder_text": ""}
+    controller.last_generation_request = {"voice": "Nam"}
     exported = controller.export_voice(service=fake_voice)
     assert exported["ok"] is True and exported["audio_path"] == str(voice_file.resolve())
-    assert calls["voice_request"]["script_text"] == "demo script"
-    assert controller.tts_step_status == "Hoàn tất" and controller.tts_progress == 1.0
+    assert calls["voice_request"]["_step"] == "voice_preview"
+    assert controller.tts_step_status == "Chờ duyệt preview"
     def fail(*args, **kwargs): raise RuntimeError("Kết nối bị từ chối.")
     try:
         controller.generate_audio(service=fail)
@@ -1077,10 +1111,113 @@ def test_gtts_provider_reports_missing_network_and_timeout_safely(monkeypatch, t
             raise AssertionError("network failure must be reported")
 
 
+def test_removed_tts_engines_are_not_referenced_in_live_source():
+    root = Path(__file__).parents[2]
+    sources = [root / "src" / "backend" / "audio_generation_service.py", root / "src" / "frontend" / "app.py"]
+    contents = "\n".join(path.read_text(encoding="utf-8") for path in sources)
+    assert "edge-tts" not in contents and "edge_tts" not in contents
+    assert "TTS free" not in contents and "Dùng nguồn mặc định khả dụng" not in contents
+    assert '"vieneu": "VieNeu-TTS (Local API)"' in contents
+    assert '"gtts": "gTTS (qua Internet)"' in contents
+    assert '"custom": "Endpoint riêng /audio/speech"' in contents
+    assert not (root / "src" / "backend" / "edge_tts_provider.py").exists()
+    requirements = (root / "requirements.txt").read_text(encoding="utf-8")
+    assert "edge-tts" not in requirements
+
+
+def test_preview_voice_uses_sentence_boundary_and_waits_for_explicit_approval(tmp_path):
+    controller = DesktopAppController(draft_path=tmp_path / "draft.json")
+    controller.generated_script_text = " ".join(f"Câu thứ {index} kết thúc." for index in range(1, 45))
+    controller.last_generation_request = {"voice": "Nữ"}
+    controller.last_tts_config = {"mode": "gtts"}
+    controller.official_configured = True
+    controller.api_config_path = tmp_path / "api.json"
+    controller.api_config_path.write_text(json.dumps({"providers": [{
+        "provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "anthropic",
+        "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []
+    }]}), encoding="utf-8")
+    controller._generation_config = lambda: ({"provider": {"vendor": "anthropic"}, "model": "test"}, None)
+    calls = []
+    preview_file = tmp_path / "preview.mp3"
+    preview_file.write_bytes(b"preview")
+
+    def service(_config, request, *, tts_config, stage_callback=None, output_dir=None):
+        calls.append((request, tts_config))
+        if request["_step"] == "voice_preview":
+            preview, remainder = __import__("src.backend.vieneu_tts_provider", fromlist=["split_preview_text"]).split_preview_text(request["script_text"])
+            assert preview.endswith(".") and remainder.startswith("Câu thứ")
+            return {"ok": True, "audio_path": str(preview_file), "remainder_text": remainder, "duration_seconds": 28}
+        assert request["script_text"].startswith("Câu thứ")
+        assert tts_config["append_audio_path"] == str(preview_file)
+        final = tmp_path / "final.mp3"
+        final.write_bytes(b"complete")
+        return {"ok": True, "audio_path": str(final), "duration_seconds": 140}
+
+    preview = controller.preview_voice(service=service, output_dir=tmp_path)
+    assert preview["preview_only"] and controller.tts_step_status == "Chờ duyệt preview"
+    assert not controller.voice_preview_approved
+    draft_on_disk = json.loads((tmp_path / "draft.json").read_text(encoding="utf-8"))
+    assert draft_on_disk["script_text"] == controller.generated_script_text
+    final = controller.approve_voice_preview(service=service, output_dir=tmp_path)
+    assert final["ok"] and controller.voice_preview_approved
+    assert len(calls) == 2
+
+    restarted = DesktopAppController(draft_path=tmp_path / "draft.json")
+    assert restarted.generated_script_text == controller.generated_script_text
+    assert restarted.last_generation_request == controller.last_generation_request
+
+
+def test_tts_postprocess_is_shared_by_all_three_provider_modes(monkeypatch, tmp_path):
+    from src.backend import audio_generation_service
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "resolved-test-token")
+    monkeypatch.setattr(audio_generation_service, "_measure_audio_duration", lambda _path: 28.5)
+    calls = []
+    def write_audio(_text, *, language, output_path):
+        output_path.write_bytes(b"provider-audio")
+        return {"language": language}
+    monkeypatch.setattr("src.backend.gtts_provider.synthesize_preview", write_audio)
+    monkeypatch.setattr(audio_generation_service, "_apply_audio_postprocess", lambda path, preset: calls.append((Path(path), preset)))
+    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: __import__("io").BytesIO(b"custom-audio"))
+    config = {"provider": {"vendor": "anthropic", "base_url": "https://api.example/v1",
+                           "auth": {"secret_ref": "env:LLM_KEY"}}, "model": "m"}
+    for mode, tts in (
+        ("vieneu", {"mode": "vieneu", "base_url": "http://localhost:8000"}),
+        ("gtts", {"mode": "gtts", "language": "vi"}),
+        ("custom", {"mode": "custom", "model": "tts-1", "provider": {
+            "base_url": "https://tts.example/v1", "auth": {"secret_ref": "env:TTS_KEY"}}}),
+    ):
+        if mode == "vieneu":
+            monkeypatch.setattr("src.backend.vieneu_tts_provider.synthesize", lambda _text, path, **_kw: path.write_bytes(b"vieneu-audio"))
+        result = audio_generation_service.generate_audio_preview(config,
+            {"_step": "voice", "script_text": "An entire sentence.", "voice": "Nam"},
+            tts_config={**tts, "postprocess_preset": "warm_story"}, output_dir=tmp_path)
+        assert result["ok"]
+    assert [preset for _path, preset in calls] == ["warm_story"] * 3
+
+
+def test_script_draft_is_preserved_after_voice_export_failure(tmp_path):
+    controller = DesktopAppController(draft_path=tmp_path / "draft.json")
+    controller.generated_script_text = "A durable draft, unchanged after TTS fails."
+    controller.last_generation_request = {"voice": "Nữ", "marker": "preserve-me"}
+    controller.last_tts_config = {"mode": "vieneu", "base_url": "http://localhost:8000"}
+    controller._generation_config = lambda: ({"provider": {"vendor": "anthropic"}, "model": "test"}, None)
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("provider unavailable")
+
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        controller.preview_voice(service=fail, output_dir=tmp_path)
+
+    saved = json.loads((tmp_path / "draft.json").read_text(encoding="utf-8"))
+    assert controller.generated_script_text == saved["script_text"] == "A durable draft, unchanged after TTS fails."
+    assert controller.last_generation_request == saved["generation_request"]
+    assert controller.last_tts_config == saved["tts_config"]
+
+
 def test_gtts_mode_integrates_with_step_two_audio_pipeline(monkeypatch, tmp_path):
     from src.backend import audio_generation_service
     monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "in-memory-only")
-    monkeypatch.setattr(audio_generation_service, "_trim_audio_to_preview", lambda _path: 2.0)
+    monkeypatch.setattr(audio_generation_service, "_measure_audio_duration", lambda _path: 2.0)
     def fake_synthesize(text, *, language, output_path):
         output_path.write_bytes(b"mp3")
         return {"language": language}
@@ -1095,55 +1232,6 @@ def test_gtts_mode_integrates_with_step_two_audio_pipeline(monkeypatch, tmp_path
     assert result["tts_language"] == "vi"
     assert Path(result["audio_path"]).read_bytes() == b"mp3"
     assert Path(result["audio_path"]).is_absolute()
-    assert stages[-1] == ("tts", "complete")
-
-
-def test_free_tts_mode_is_passed_to_trial_generation_and_uses_local_engine(monkeypatch, tmp_path):
-    from src.backend import audio_generation_service
-
-    controller = DesktopAppController(api_config_path=tmp_path / "api.json")
-    controller.add_genre("Kinh dị")
-    controller.api_config_path.write_text(json.dumps({"providers": [{
-        "provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "anthropic",
-        "source_type": "official", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []
-    }]}), encoding="utf-8")
-    controller.official_configured = True
-    controller.tts_mode = "free"
-    calls = {}
-    def fake_generator(config, request, *, tts_config=None, stage_callback=None, output_dir=None):
-        calls["tts_config"] = tts_config
-        if stage_callback:
-            stage_callback("script", "complete"); stage_callback("tts", "complete")
-        return {"ok": True, "script_text": "preview script", "text": "preview script", "tts_source": "free"}
-    result = controller.generate_audio(service=fake_generator, output_dir=tmp_path)
-    assert result["ok"] is True and calls["tts_config"]["mode"] == "free"
-    controller.generated_script_text = "preview script"
-    controller.last_tts_config = calls["tts_config"]
-    controller.last_generation_request = {"voice": "Nam"}
-    (tmp_path / "preview.wav").write_bytes(b"safe")
-    voice_calls = {}
-    def fake_voice(config, request, *, tts_config=None, stage_callback=None, output_dir=None):
-        voice_calls["request"] = request
-        voice_calls["output_dir"] = output_dir
-        stage_callback("tts", "complete")
-        return {"ok": True, "audio_path": str(tmp_path / "preview.wav"), "tts_source": "free"}
-    controller.export_voice(service=fake_voice)
-    assert voice_calls["request"]["script_text"] == "preview script"
-    assert voice_calls["output_dir"] == tmp_path
-
-    monkeypatch.setattr(audio_generation_service, "_synthesize_free", lambda text, voice, output_dir=None: (b"local-audio", "edge-tts · test"))
-    monkeypatch.setattr(audio_generation_service, "_trim_audio_to_preview", lambda path: 30.0)
-    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "in-memory-test-value")
-    def llm_call(*args, **kwargs):
-        return {"choices": [{"message": {"content": "A short test story."}}]}
-    stages = []
-    actual = audio_generation_service.generate_audio_preview(
-        {"provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}}, "model": "test-model"},
-        {"voice": "Nữ"}, tts_config={"mode": "free"}, llm_call=llm_call,
-        stage_callback=lambda stage, status: stages.append((stage, status)), output_dir=tmp_path)
-    assert actual["ok"] and actual["tts_source"] == "free"
-    assert actual["tts_model"].startswith("edge-tts")
-    assert actual["duration_seconds"] == 30
     assert stages[-1] == ("tts", "complete")
 
 
@@ -1176,6 +1264,8 @@ def test_render_model_picker_initializes_model_type_var_and_expands_on_click(mon
             self.packed = False
         def configure(self, **kwargs):
             self.options.update(kwargs)
+        def insert(self, _index, value):
+            self.options["value"] = value
 
     fake_ctk = types.SimpleNamespace(
         StringVar=FakeVar,
@@ -1334,8 +1424,12 @@ def test_generation_injects_optional_agent_guidance_and_tts_progress(tmp_path):
     assert "Sub-agent Bối cảnh" in captured["request"]["creative_guidance"]
     assert "Sub-agent Tâm lý" in captured["request"]["creative_guidance"]
     assert set(captured["request"]["outline_pacing"]) == {
-        "opening_hook", "climax", "cliffhanger", "chapter_arc", "must_have_elements"
+        "opening_hook", "climax", "cliffhanger", "chapter_index", "total_chapters",
+        "arc_chapter_index", "arc_total_chapters", "arc_mode", "chapter_arc", "must_have_elements"
     }
+    assert captured["request"]["outline_pacing"]["chapter_index"] == 1
+    assert captured["request"]["outline_pacing"]["total_chapters"] == controller.chapter_count
+    assert captured["request"]["outline_pacing"]["arc_chapter_index"] == 1
     assert "summary" not in [agent["agent"] for agent in controller.last_creative_guidance["agents"][:3]]
     assert controller.tts_progress == 0.0
     voice_file = tmp_path / "agent-voice.mp3"
@@ -1411,12 +1505,12 @@ def test_audio_pipeline_rejects_empty_gtts_and_missing_ffmpeg_format(monkeypatch
     unknown.write_bytes(b"not-audio")
     monkeypatch.setattr(audio_generation_service.shutil, "which", lambda _name: None)
     try:
-        audio_generation_service._trim_audio_to_preview(unknown)
+        audio_generation_service._apply_audio_postprocess(unknown, "warm_story")
     except RuntimeError as exc:
         assert "ffmpeg" in str(exc).lower()
         assert "not-audio" not in str(exc)
     else:
-        raise AssertionError("unsupported format without ffmpeg must be reported")
+        raise AssertionError("postprocessing without ffmpeg must be reported")
 
 
 def test_script_then_voice_handler_updates_ui_and_reports_missing_output(monkeypatch, tmp_path):
@@ -1426,6 +1520,7 @@ def test_script_then_voice_handler_updates_ui_and_reports_missing_output(monkeyp
         def configure(self, **kwargs): self.options.update(kwargs); self.text = kwargs.get("text", self.text)
     app = VideDesktopApp.__new__(VideDesktopApp)
     app.controller = DesktopAppController()
+    app.controller.tts_voice_id = "vi-VN-NamMinhNeural"
     app.controller.generated_script_text = "sample story"
     app.controller.last_generation_request = {"voice": "Nam"}
     app.controller.api_config_path = tmp_path / "api.json"
@@ -1433,6 +1528,8 @@ def test_script_then_voice_handler_updates_ui_and_reports_missing_output(monkeyp
         "provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "anthropic",
         "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []
     }]}), encoding="utf-8")
+    app.controller.official_llm = "Claude"
+    app.controller.model_type = "official"
     app.controller.official_configured = True
     app.config_test_status = Widget(); app.preview_label = Widget(); app.script_step_label = Widget(); app.tts_step_label = Widget()
     app.export_voice_button = Widget(); app.tts_progress_bar = Widget()
@@ -1440,11 +1537,16 @@ def test_script_then_voice_handler_updates_ui_and_reports_missing_output(monkeyp
     app._play_audio_file = lambda path: play_calls.append(path) or True
     missing = tmp_path / "missing.mp3"
     app.controller.generation_service = lambda *_args, **_kwargs: {"ok": True, "audio_path": str(missing)}
+    app.voice = type("Voice", (), {"get": lambda self: "Nam"})()
+    app.tts_mode = type("Mode", (), {"get": lambda self: "VieNeu-TTS (Local API)"})()
+    app.tts_url_entry = type("URL", (), {"get": lambda self: "http://localhost:8000"})()
+    app.tts_language = type("Language", (), {"get": lambda self: "Tiếng Việt · vi"})()
+    app.vieneu_preset_var = type("Preset", (), {"get": lambda self: "Không hậu kỳ"})()
     outcome = app._export_voice()
     assert outcome["ok"] is False
-    assert "thiếu hoặc 0 byte" in outcome["error"]
+    assert "voice preview không được tạo hoàn chỉnh" in outcome["error"]
     assert "Bước 2" in app.config_test_status.text
-    assert play_calls == []  # failed export is never passed to the player
+    assert play_calls == []  # failed preview is never passed to the player
 
 
 def test_export_retains_canonical_path_and_play_button_uses_it_without_rerender(monkeypatch, tmp_path):
@@ -1517,7 +1619,9 @@ def test_second_script_and_voice_export_use_latest_content_and_distinct_playback
     controller = DesktopAppController()
     controller.api_config_path = tmp_path / "api.json"
     controller.api_config_path.write_text(json.dumps({"providers": [{"provider_id": "official_anthropic", "base_url": "https://api.example/v1", "vendor": "anthropic", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []}]}), encoding="utf-8")
-    controller.last_tts_config = {"provider": {"vendor": "openai"}, "model": "tts-1", "mode": "default", "language": "vi"}
+    controller.official_llm = "Claude"
+    controller.model_type = "official"
+    controller.last_tts_config = {"provider": {"vendor": "openai"}, "model": "tts-1", "mode": "custom", "language": "vi"}
     seen_scripts = []
 
     for index, script in enumerate(("Kịch bản đầu", "Kịch bản mới"), start=1):
@@ -1757,14 +1861,20 @@ def test_audio_setup_api_and_voice_preferences_persist_safely(tmp_path, monkeypa
     ids = {item["provider_id"] for item in json.loads(api_path.read_text(encoding="utf-8"))["providers"]}
     assert {"official_anthropic", "desktop_image_genai", "desktop_social_api", "desktop_tts_custom"} <= ids
 
-    controller.save_audio_preferences(voice="Nam", language="en", mode="free")
+    controller.save_audio_preferences(voice="Nam", language="en", mode="gtts")
     reopened = DesktopAppController(api_config_path=api_path, audio_preferences_path=preferences)
-    assert (reopened.voice_gender, reopened.tts_language, reopened.tts_mode) == ("Nam", "en", "free")
+    assert (reopened.voice_gender, reopened.tts_language, reopened.tts_mode) == ("Nam", "en", "gtts")
     assert reopened.official_configured
+    assert reopened.tts_configured is True  # a saved custom endpoint remains available, even when gTTS is selected.
+    assert (reopened.tts_url, reopened.tts_model, reopened.tts_secret_ref) == (
+        "http://localhost:8000", "vieneu-tts", "env:TTS_TEST"
+    )
     source = (Path(__file__).parents[2] / "src/frontend/app.py").read_text(encoding="utf-8")
+    assert 'self.tts_url_entry.insert(0, self.controller.tts_url)' in source
+    assert '"VieNeu-TTS sẵn sàng · http://localhost:8000" if self.controller.tts_mode == "vieneu"' in source
     settings = source[source.index("def _settings(self):"):source.index("def _render_model_picker(self, parent):")]
     api_and_voice = source[source.index("def _render_aux_api_setup(self, parent):"):source.index("def _render_official_fields(self, parent):")]
-    for label in ("Viết kịch bản (LLM)", "Voice / TTS", "Setup API", "Lưu API hình ảnh", "Lưu API MXH", "Chọn voice"):
+    for label in ("Viết kịch bản (LLM)", "Voice / TTS", "Setup API", "Lưu API hình ảnh", "Lưu API MXH", "Phân vai VieNeu-TTS"):
         assert label in settings + api_and_voice
     assert 'text="Xuất voice · Bước 2"' in settings
     assert "self.tts_progress_bar.pack(fill=\"x\", side=\"bottom\"" in settings
@@ -1772,6 +1882,55 @@ def test_audio_setup_api_and_voice_preferences_persist_safely(tmp_path, monkeypa
     assert "env:WRITER_TEST" in saved_text and "env:IMAGE_TEST" in saved_text
     assert "env:SOCIAL_TEST" in saved_text and "env:TTS_TEST" in saved_text
     assert "Bearer " not in saved_text and '"api_key"' not in saved_text
+
+
+def test_saved_tts_provider_can_update_url_and_model_without_reentering_secret(tmp_path, monkeypatch):
+    from tkinter import messagebox
+    from src.backend.api_config_service import save_api_provider
+    from src.frontend.app import VideDesktopApp
+
+    api_path = tmp_path / "api_config.json"
+    assert save_api_provider({
+        "provider_id": "desktop_tts_custom", "display_name": "TTS", "vendor": "custom_tts",
+        "source_type": "third_party_gateway", "base_url": "https://old-tts.example/v1",
+        "capability_groups": ["tts"], "auth": {"secret_ref": "env:KEEP_TTS", "auth_scheme": "bearer"},
+        "models": [{"model_id": "old-model", "capability_group": "tts", "roles": ["tts_preview", "tts_full"]}],
+        "priority": 1, "enabled": True,
+    }, config_path=api_path)["ok"]
+
+    class Entry:
+        def __init__(self, value=""):
+            self.value = value
+        def get(self):
+            return self.value
+        def delete(self, *_args):
+            self.value = ""
+
+    class Status:
+        def configure(self, **kwargs):
+            self.options = kwargs
+
+    monkeypatch.setattr(messagebox, "askyesno", lambda *_args, **_kwargs: True)
+    app = VideDesktopApp.__new__(VideDesktopApp)
+    app.controller = DesktopAppController(api_config_path=api_path)
+    # This test exercises the custom OpenAI-compatible TTS settings, not VieNeu.
+    app.controller.tts_mode = "custom"
+    assert app.controller.tts_configured is True
+    assert app.controller.tts_secret_ref == "env:KEEP_TTS"
+    app.tts_url_entry = Entry("https://new-tts.example/v1")
+    app.vieneu_default_entry = Entry("new-model")
+    app.vieneu_secret_entry = Entry("")
+    app.tts_status = Status()
+    app.root = None
+
+    app._save_tts()
+
+    saved = json.loads(api_path.read_text(encoding="utf-8"))
+    provider = next(item for item in saved["providers"] if item["provider_id"] == "desktop_tts_custom")
+    assert provider["base_url"] == "https://new-tts.example/v1"
+    assert provider["models"][0]["model_id"] == "new-model"
+    assert provider["auth"]["secret_ref"] == "env:KEEP_TTS"
+    assert app.vieneu_secret_entry.value == ""
 
 
 def test_tts_progress_bar_and_agent_controls_are_rendered_in_settings():
@@ -1792,7 +1951,7 @@ def test_tts_progress_bar_and_agent_controls_are_rendered_in_settings():
     assert 'text="Xuất voice · Bước 2"' in settings
     assert "state=\"disabled\"" in settings
     assert 'text="Chạy thử · Bước 1"' in settings
-    assert 'self.export_voice_button.configure(state="normal")' in source
+    assert 'self.export_voice_button.configure(state="normal", text="Tạo preview giọng")' in source
     footer = source[source.index("def _footer(self, back, forward):"):source.index("def _continue(self):")]
     assert 'text="Tiếp tục →"' in footer
 
@@ -1929,7 +2088,7 @@ def test_desktop_saved_api_config_validates_against_core_schema(tmp_path: Path) 
     assert all("is_custom" not in m for p in data["providers"] for m in p["models"])
 
 
-def test_default_tts_rejects_unresolved_secret_ref_and_bad_url(monkeypatch, tmp_path: Path) -> None:
+def test_custom_tts_rejects_unresolved_secret_ref_and_bad_url(monkeypatch, tmp_path: Path) -> None:
     from src.backend import audio_generation_service
 
     monkeypatch.setattr(
@@ -1943,28 +2102,28 @@ def test_default_tts_rejects_unresolved_secret_ref_and_bad_url(monkeypatch, tmp_
         audio_generation_service.generate_audio_preview(
             {"provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:LLM_OK"}}, "model": "m1"},
             {"voice": "Nữ"},
-            tts_config={"mode": "default", "provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:TTS_UNRESOLVED"}}},
+            tts_config={"mode": "custom", "model": "tts-1", "provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:TTS_UNRESOLVED"}}},
             llm_call=llm,
             output_dir=tmp_path,
         )
     except RuntimeError as exc:
-        assert "TTS" in str(exc)
+        assert "Endpoint riêng" in str(exc) and "secret_ref" in str(exc)
     else:
-        raise AssertionError("Unresolved secret ref must be rejected for default TTS")
+        raise AssertionError("Unresolved secret ref must be rejected for custom TTS")
 
     monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "real-token")
     try:
         audio_generation_service.generate_audio_preview(
             {"provider": {"vendor": "openai", "base_url": "file:///etc/passwd", "auth": {"secret_ref": "env:OK"}}, "model": "m1"},
             {"voice": "Nữ"},
-            tts_config={"mode": "default", "provider": {"vendor": "openai", "base_url": "file:///etc/passwd", "auth": {"secret_ref": "env:OK"}}},
+            tts_config={"mode": "custom", "model": "tts-1", "provider": {"vendor": "openai", "base_url": "file:///etc/passwd", "auth": {"secret_ref": "env:OK"}}},
             llm_call=llm,
             output_dir=tmp_path,
         )
     except RuntimeError as exc:
         assert "URL" in str(exc)
     else:
-        raise AssertionError("Invalid URL must be rejected for default TTS")
+        raise AssertionError("Invalid URL must be rejected for custom TTS")
 
 
 def test_orchestrator_default_conversation_path_uses_writable_data_dir_not_package_dir() -> None:

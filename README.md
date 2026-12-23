@@ -8,7 +8,9 @@ Vide là ứng dụng desktop tiếng Việt hỗ trợ xây dựng nội dung t
 
 - Giao diện desktop dùng CustomTkinter, có chế độ chạy headless để kiểm tra backend.
 - Quản lý hồ sơ/tài khoản và cấu hình LLM chính thức hoặc endpoint tương thích/gateway.
-- Sinh kịch bản qua API LLM; hỗ trợ cấu hình TTS, tạo/nghe thử audio và gTTS tùy chọn.
+- Sinh kịch bản qua API LLM; hỗ trợ ba nguồn TTS: VieNeu-TTS (Local API, mặc định), gTTS (qua Internet) và Endpoint riêng `/audio/speech`.
+- Tạo voice preview khoảng 27–30 giây theo ranh giới câu, nghe duyệt trước khi render phần còn lại; bản thảo được lưu bền vững.
+- Hậu kỳ âm thanh FFmpeg dùng chung với các preset `warm_story` và `dark_thriller`.
 - Chọn ảnh tĩnh hoặc tạo ảnh qua endpoint tương thích; ghép ảnh và audio thành clip bằng FFmpeg.
 - Wizard và agent workflow cho chủ đề, thể loại, độ dài chương, tóm tắt/memory, định dạng media, preview giọng, kênh và kiểm duyệt bài.
 - Floating Assistant/Orchestrator định tuyến một số yêu cầu tới module liên quan.
@@ -116,7 +118,7 @@ requirements-dev.txt Dependencies phát triển/kiểm thử
 ## Quy tắc nghiệp vụ quan trọng
 
 - Chương chỉ hoàn thành khi có **ít nhất 1.501 từ**; thử mở rộng tối đa 3 lần nếu ngắn hơn.
-- Preview giọng có độ dài quy ước 30 giây; file đo được chấp nhận trong khoảng 27–33 giây.
+- Preview giọng dừng ở ranh giới câu gần mốc 28 giây; không cắt giữa chữ/câu. Độ dài thực tế tùy độ dài câu và tốc độ đọc.
 - Không render TTS đầy đủ trước khi người dùng chấp nhận preview.
 - Khi lỗi provider/quota/mạng, workflow có checkpoint để tiếp tục mà giữ dữ liệu đã hoàn tất.
 - Kiểm duyệt kênh có thể chặn hoặc yêu cầu người dùng xem lại trước khi xếp hàng đăng.

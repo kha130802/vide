@@ -17,6 +17,7 @@ from ...backend.creative_support_service import (
     analyze_consistency_review,
     analyze_summary,
     build_creative_guidance,
+    sanitize_tts_text,
 )
 from .atomic_state import atomic_write_project_state
 from .expand import EXPANSION_PROMPT_RULES, expand_chapter
@@ -111,6 +112,7 @@ def generate_chapter(
     body = writer(chapter_index, writer_outline, bible_snapshot)
     if not isinstance(body, str):
         raise ValueError("writer must return chapter text")
+    body = sanitize_tts_text(body)
     chapter = existing if existing is not None else {
         "chapter_index": chapter_index,
         "word_count": 0,
@@ -201,8 +203,10 @@ def write_chapters_in_order(
                 chapter_outline, outline_enabled=True, context_enabled=False,
                 psychology_enabled=False, consistency_enabled=False, summary_enabled=False,
                 story_bible=story_bible, chapter_index=index, genre_profile=active_genre_profile,
-                chapter_count=chapter_count, active_arc=chapter_active_arc,
-                resolved_arcs=chapter_resolved_arcs,
+                chapter_count=chapter_count, total_chapters=chapter_count,
+                arc_chapter_index=(chapter_outline.get("arc_chapter_index") if isinstance(chapter_outline, Mapping) else None),
+                arc_total_chapters=(chapter_outline.get("arc_total_chapters") if isinstance(chapter_outline, Mapping) else None),
+                active_arc=chapter_active_arc, resolved_arcs=chapter_resolved_arcs,
             )["agents"][0]
             planned_beats = outline_support.get("beats")
             if isinstance(chapter_outline, Mapping):

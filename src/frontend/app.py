@@ -1,7 +1,9 @@
 """Three-screen No-Code Audio desktop application."""
 from __future__ import annotations
 
+import logging
 import re
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -53,7 +55,7 @@ def get_audio_preferences_path():
 
 class DesktopAppController:
     """Framework-neutral state/controller; safe for headless interaction tests."""
-    def __init__(self, *, account_config_path=None, api_config_path=None, social_accounts_path=None, social_posts_path=None, image_config_path=None, audio_preferences_path=None) -> None:
+    def __init__(self, *, account_config_path=None, api_config_path=None, social_accounts_path=None, social_posts_path=None, image_config_path=None, audio_preferences_path=None, draft_path=None) -> None:
         self.screen = "dashboard"
         self.genres: list[str] = []
         self.main_genre: str | None = None
@@ -74,13 +76,20 @@ class DesktopAppController:
         self.gateway_secret_ref = ""
         self.gateway_configured = False
         self.voice_gender = "Nữ"
-        self.tts_voice_id = ""
+        self.voice_map = {}
         self.tts_provider_id = ""
-        self.tts_url = ""
-        self.tts_model = "tts-1"
         self.tts_secret_ref = ""
+        self.tts_url = "http://localhost:8000"
+        self.vieneu_url = "http://localhost:8000"
+        self.tts_custom_url = ""
+        self.vieneu_voice_map = {}
+        self.vieneu_default_voice = ""
+        self.vieneu_preset = ""
+        self.vieneu_model = "vieneu-tts"
+        self.tts_model = "tts-1"
+        self.tts_custom_model = "tts-1"
         self.tts_configured = False
-        self.tts_mode = "default"
+        self.tts_mode = "vieneu"
         self.tts_language = "vi"
         self.script_step_status = "Chưa chạy"
         self.tts_step_status = "Chưa chạy"
@@ -105,7 +114,12 @@ class DesktopAppController:
         self.social_posts_path = social_posts_path
         self.image_config_path = image_config_path
         self.audio_preferences_path = audio_preferences_path
+        self.draft_path = Path(draft_path) if draft_path is not None else get_writable_data_dir() / "script_drafts" / "latest.json"
         self.audio_preferences = self._load_audio_preferences()
+        self.tts_url = str(self.audio_preferences.get("vieneu_base_url", "http://localhost:8000"))
+        self.vieneu_voice_map = dict(self.audio_preferences.get("vieneu_voice_map", {}))
+        self.vieneu_default_voice = str(self.audio_preferences.get("vieneu_default_voice", ""))
+        self.vieneu_preset = str(self.audio_preferences.get("vieneu_preset", ""))
         saved_genres = self.audio_preferences.get("genres")
         genre_source = saved_genres if isinstance(saved_genres, list) else BASIC_GENRES
         self.available_genres = []
@@ -132,8 +146,15 @@ class DesktopAppController:
         self.image_config = load_image_config(image_config_path)
         self.voice_gender = str(self.audio_preferences.get("voice", "Nữ"))
         self.tts_language = str(self.audio_preferences.get("language", "vi"))
-        self.tts_mode = str(self.audio_preferences.get("mode", "default"))
-        self.tts_voice_id = str(self.audio_preferences.get("voice_id", ""))
+        self.vieneu_url = str(self.audio_preferences.get("vieneu_base_url", "http://localhost:8000"))
+        self.tts_url = self.vieneu_url
+        self.vieneu_model = str(self.audio_preferences.get("vieneu_model", "vieneu-tts"))
+        self.tts_custom_model = "tts-1"
+        self.tts_mode = str(self.audio_preferences.get("mode", "vieneu"))
+        if self.tts_mode not in {"vieneu", "gtts", "custom"}:
+            self.tts_mode = "vieneu"
+        self.tts_url = self.vieneu_url if self.tts_mode != "custom" else self.tts_url
+        self.tts_model = self.vieneu_model if self.tts_mode != "custom" else self.tts_custom_model
         self.image_mode = self.image_config["image_mode"]
         self.static_image_path = self.image_config["static_image_path"]
         self.generated_image_path = self.image_config["generated_image_path"]
@@ -145,12 +166,20 @@ class DesktopAppController:
         self.account_name = self.account_state["current"]
         self.account_names = self.account_state["accounts"]
         self.gateway_account_name = self.account_name
+        self.gateway_provider_id = "gateway_" + account_key(self.account_name)
         self.voice_output_path = ""
         self.last_tts_config: dict[str, Any] | None = None
         self.last_tts_output_dir = None
         self.generated_script_text = ""
         self.last_generation_request: dict[str, Any] | None = None
+        self.last_tts_config: dict[str, Any] | None = None
+        self.preview_remainder_text = ""
+        self.preview_audio_path = ""
+        self.preview_tts_mode: str | None = None
+        self.preview_voice_signature: dict[str, Any] | None = None
+        self.voice_preview_approved = False
         self.generation_status = ""
+        self._load_script_draft()
         self.generation_service = generate_audio_preview
         self.voice_player = None
         self.social_platform = PLATFORMS[0]
@@ -175,19 +204,17 @@ class DesktopAppController:
             llm_protocols = ui_meta.get("llm_protocols", {})
             defaults = configured.get("group_defaults", {}) if isinstance(configured.get("group_defaults"), dict) else {}
             llm_default = defaults.get("llm", {}) if isinstance(defaults.get("llm"), dict) else {}
-            for provider in configured.get("providers", []):
+            active_llm_pid = str(llm_default.get("active_provider_id") or "")
+            providers = configured.get("providers", [])
+            for provider in providers:
                 pid = str(provider.get("provider_id", ""))
-                default_sel = llm_default.get("active_model_id") if llm_default.get("active_provider_id") == pid else None
+                default_sel = llm_default.get("active_model_id") if active_llm_pid == pid else None
                 persisted_sel = provider.get("selected_model_id") or selected_models.get(pid) or default_sel
-                if pid.startswith("gateway_") and (pid == "gateway_" + account_key(self.account_name) or pid == "third_party_gateway"):
-                    self.gateway_configured = True
-                    self.gateway_provider_id = pid
-                    self.gateway_account_name = self.account_name if pid != "third_party_gateway" else "Default"
-                    self.gateway_secret_ref = provider.get("auth", {}).get("secret_ref", "")
-                    self.gateway_url = provider.get("base_url", "")
-                    self.gateway_protocol = llm_protocols.get(pid, "anthropic_messages" if str(self.gateway_url).rstrip("/").lower().endswith("/messages") else "openai_chat_completions")
-                    models = provider.get("models", [])
-                    self.gateway_model = str(persisted_sel or (models[0].get("model_id", "") if models else ""))
+                if (
+                    pid == "gateway_" + account_key(self.account_name)
+                    or (self.account_name == "Default" and pid == "third_party_gateway")
+                ):
+                    self._apply_loaded_gateway_provider(provider, persisted_sel, llm_protocols)
                 elif pid.startswith("official_"):
                     vendor = provider.get("vendor")
                     llm_name = next((name for name, meta in official_llms().items() if meta["vendor"] == vendor), None)
@@ -212,9 +239,50 @@ class DesktopAppController:
                 if pid == "desktop_tts_custom" and "tts" in provider.get("capability_groups", []):
                     self.tts_configured = True
                     self.tts_provider_id = pid
-                    self.tts_url = provider.get("base_url", "")
+                    self.tts_custom_url = provider.get("base_url", "")
+                    auth = provider.get("auth", {})
+                    self.tts_secret_ref = auth.get("secret_ref", "") if isinstance(auth, dict) else ""
                     models = provider.get("models", [])
-                    self.tts_model = models[0].get("model_id", "tts-1") if models else "tts-1"
+                    self.tts_custom_model = models[0].get("model_id", "tts-1") if models else "tts-1"
+                    self.tts_provider_id = pid
+                    if self.tts_mode == "custom":
+                        self.tts_url = self.tts_custom_url
+                        self.tts_model = self.tts_custom_model
+            active_provider = next(
+                (item for item in providers if isinstance(item, dict) and str(item.get("provider_id", "")) == active_llm_pid),
+                None,
+            )
+            if active_provider is not None and (
+                active_provider.get("source_type") == "third_party_gateway"
+                or active_llm_pid == "third_party_gateway"
+                or active_llm_pid.startswith("gateway_")
+            ) and "llm" in active_provider.get("capability_groups", ["llm"]):
+                persisted_sel = (
+                    active_provider.get("selected_model_id")
+                    or selected_models.get(active_llm_pid)
+                    or llm_default.get("active_model_id")
+                )
+                self._apply_loaded_gateway_provider(active_provider, persisted_sel, llm_protocols)
+                self.model_type = "third_party_gateway"
+                self.api_section = None
+            elif not self.gateway_configured:
+                fallback_gateway = next(
+                    (
+                        item for item in providers
+                        if isinstance(item, dict)
+                        and (
+                            item.get("source_type") == "third_party_gateway"
+                            or str(item.get("provider_id", "")) == "third_party_gateway"
+                            or str(item.get("provider_id", "")).startswith("gateway_")
+                        )
+                        and "llm" in item.get("capability_groups", [])
+                    ),
+                    None,
+                )
+                if fallback_gateway is not None:
+                    fb_pid = str(fallback_gateway.get("provider_id", ""))
+                    persisted_sel = fallback_gateway.get("selected_model_id") or selected_models.get(fb_pid)
+                    self._apply_loaded_gateway_provider(fallback_gateway, persisted_sel, llm_protocols)
         except (OSError, ValueError, TypeError):
             pass
         self.social_accounts_state = load_social_accounts(self.social_accounts_path)
@@ -235,6 +303,33 @@ class DesktopAppController:
         except (OSError, ValueError, TypeError):
             pass
 
+    def _load_script_draft(self):
+        import json
+        try:
+            data = json.loads(self.draft_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return False
+        if not isinstance(data, dict) or not isinstance(data.get("script_text"), str):
+            return False
+        self.generated_script_text = data["script_text"]
+        request = data.get("generation_request")
+        self.last_generation_request = request if isinstance(request, dict) else {"voice": self.voice_gender}
+        config = data.get("tts_config")
+        self.last_tts_config = config if isinstance(config, dict) else None
+        self.generation_status = "Đã khôi phục bản thảo từ ổ đĩa."
+        self.script_step_status = "Hoàn tất"
+        return True
+
+    def _persist_script_draft(self):
+        from src.backend.api_config_service import _atomic_write_json
+        self.draft_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(self.draft_path, {
+            "script_text": self.generated_script_text,
+            "generation_request": self.last_generation_request or {},
+            "tts_config": self.last_tts_config or {},
+        })
+        return self.draft_path
+
     def _load_audio_preferences(self):
         import json
         path = self.audio_preferences_path or get_audio_preferences_path()
@@ -244,16 +339,40 @@ class DesktopAppController:
         except (OSError, ValueError, TypeError):
             return {}
 
-    def save_audio_preferences(self, *, voice=None, language=None, mode=None, voice_id=None):
+    def save_audio_preferences(self, *, voice=None, language=None, mode=None,
+                               vieneu_base_url=None, vieneu_voice_map=None, vieneu_default_voice=None, vieneu_preset=None, vieneu_model=None):
         import json
         from src.backend.api_config_service import _atomic_write_json
         if voice is not None: self.voice_gender = str(voice)
         if language is not None: self.tts_language = str(language)
-        if mode is not None: self.tts_mode = str(mode)
-        if voice_id is not None: self.tts_voice_id = str(voice_id)
+        if vieneu_base_url is not None:
+            self.vieneu_url = str(vieneu_base_url).strip() or "http://localhost:8000"
+            if mode == "vieneu" or self.tts_mode == "vieneu":
+                self.tts_url = self.vieneu_url
+        if vieneu_model is not None:
+            self.vieneu_model = str(vieneu_model).strip() or "vieneu-tts"
+        if mode == "custom" and self.tts_mode != "custom" and not self.tts_provider_id:
+            self.tts_custom_url = ""
+            self.tts_custom_model = "tts-1"
+        if mode is not None:
+            self.tts_mode = str(mode) if str(mode) in {"vieneu", "gtts", "custom"} else "vieneu"
+            if self.tts_mode in {"vieneu", "gtts"}:
+                self.tts_url = self.vieneu_url
+                self.tts_model = self.vieneu_model
+            elif self.tts_mode == "custom":
+                self.tts_url = self.tts_custom_url
+                self.tts_model = self.tts_custom_model
+        # Keep a saved custom provider available for switching back later.
+        self.tts_configured = bool(self.vieneu_url) if self.tts_mode == "vieneu" else bool(self.tts_provider_id)
+        if vieneu_voice_map is not None: self.vieneu_voice_map = dict(vieneu_voice_map)
+        if vieneu_default_voice is not None: self.vieneu_default_voice = str(vieneu_default_voice)
+        if vieneu_preset is not None: self.vieneu_preset = str(vieneu_preset)
         path = Path(self.audio_preferences_path or get_audio_preferences_path())
         data = {"voice": self.voice_gender, "language": self.tts_language, "mode": self.tts_mode,
-                "voice_id": self.tts_voice_id, "genres": list(self.available_genres),
+                "vieneu_base_url": self.vieneu_url, "vieneu_voice_map": self.vieneu_voice_map,
+                "vieneu_default_voice": self.vieneu_default_voice, "vieneu_preset": self.vieneu_preset,
+                "vieneu_model": self.vieneu_model,
+                "genres": list(self.available_genres),
                 "main_genre": self.main_genre,
                 "selected_secondary_genres": [name for name in self.genres if name.casefold() != (self.main_genre or "").casefold()]}
         _atomic_write_json(path, data)
@@ -311,7 +430,10 @@ class DesktopAppController:
             pid = str(provider.get("provider_id", ""))
             default_sel = llm_default.get("active_model_id") if llm_default.get("active_provider_id") == pid else None
             persisted_sel = provider.get("selected_model_id") or selected_models.get(pid) or default_sel
-            if pid == self.gateway_provider_id or (self.account_name == "Default" and pid == "third_party_gateway"):
+            if (
+                pid == self.gateway_provider_id
+                or (self.account_name == "Default" and pid == "third_party_gateway")
+            ):
                 self.gateway_configured = True
                 self.gateway_provider_id = pid
                 self.gateway_secret_ref = provider.get("auth", {}).get("secret_ref", "")
@@ -341,6 +463,67 @@ class DesktopAppController:
                         self.official_model = str(persisted_sel or model_ids[0])
                         if self.official_model not in known: self.official_model = model_ids[0]
 
+    def _resolve_gateway_account_name(self, provider: dict[str, Any]) -> str:
+        pid = str(provider.get("provider_id", ""))
+        if pid == "third_party_gateway":
+            return "Default"
+        key = pid.removeprefix("gateway_")
+        matched = next((name for name in self.account_names if account_key(name) == key), None)
+        if matched:
+            return matched
+        display_name = str(provider.get("display_name") or "").strip()
+        if display_name.startswith("Gateway · "):
+            candidate = display_name.removeprefix("Gateway · ").strip()
+            if candidate:
+                if candidate not in self.account_names:
+                    self.account_names.append(candidate)
+                return candidate
+        return self.account_name
+
+    def _apply_loaded_gateway_provider(self, provider: dict[str, Any], persisted_sel: Any, llm_protocols: dict[str, Any]) -> None:
+        pid = str(provider.get("provider_id", ""))
+        self.gateway_configured = True
+        self.gateway_provider_id = pid
+        self.gateway_account_name = self._resolve_gateway_account_name(provider)
+        auth = provider.get("auth", {})
+        self.gateway_secret_ref = auth.get("secret_ref", "") if isinstance(auth, dict) else ""
+        self.gateway_url = str(provider.get("base_url", ""))
+        self.gateway_protocol = llm_protocols.get(
+            pid,
+            "anthropic_messages" if self.gateway_url.rstrip("/").lower().endswith("/messages") else "openai_chat_completions",
+        )
+        models = provider.get("models", [])
+        self.gateway_model = str(persisted_sel or (models[0].get("model_id", "") if models and isinstance(models[0], dict) else ""))
+
+    def _load_gateway_provider_settings(self) -> None:
+        """Reload only the currently selected gateway account's saved metadata."""
+        import json
+        self.gateway_configured = False
+        self.gateway_secret_ref = ""
+        self.gateway_url = ""
+        self.gateway_model = ""
+        self.gateway_protocol = "openai_chat_completions"
+        try:
+            config_file = self.api_config_path or get_writable_config_path()
+            configured = json.loads(config_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        ui_meta = load_provider_ui_meta(config_file)
+        selected_models = ui_meta.get("selected_models", {})
+        llm_protocols = ui_meta.get("llm_protocols", {})
+        defaults = configured.get("group_defaults", {}) if isinstance(configured.get("group_defaults"), dict) else {}
+        llm_default = defaults.get("llm", {}) if isinstance(defaults.get("llm"), dict) else {}
+        target_pid = getattr(self, "gateway_provider_id", "gateway_" + account_key(self.gateway_account_name))
+        for provider in configured.get("providers", []):
+            if not isinstance(provider, dict):
+                continue
+            pid = str(provider.get("provider_id", ""))
+            if pid == target_pid or (self.gateway_account_name == "Default" and pid == "third_party_gateway"):
+                default_sel = llm_default.get("active_model_id") if llm_default.get("active_provider_id") == pid else None
+                persisted_sel = provider.get("selected_model_id") or selected_models.get(pid) or default_sel
+                self._apply_loaded_gateway_provider(provider, persisted_sel, llm_protocols)
+                return
+
     def save_gateway_account(self, name, *, path=None):
         value = str(name).strip()
         if not value: raise ValueError("Tên account API bên thứ 3 không được để trống")
@@ -351,6 +534,7 @@ class DesktopAppController:
         self.account_state = save_accounts(self.account_names, self.account_name, path=path or self.account_config_path)
         self.account_state = load_accounts(path=path or self.account_config_path)
         self.account_names = self.account_state["accounts"]
+        self._load_gateway_provider_settings()
         return value
 
     def rename_account(self, old_name, new_name, *, path=None):
@@ -377,16 +561,19 @@ class DesktopAppController:
         except (OSError, ValueError, TypeError):
             raise RuntimeError("Không tìm thấy cấu hình API đã lưu; lưu account và API trước khi chạy thử.") from None
         provider = next((dict(item) for item in saved.get("providers", []) if item.get("provider_id") == provider_id), None)
+        if provider is None and self.model_type == "official" and self.official_llm == "Claude":
+            suffix = "" if self.account_name == "Default" else "_" + account_key(self.account_name)
+            provider = next((dict(item) for item in saved.get("providers", []) if str(item.get("provider_id", "")) == "official_anthropic" + suffix and item.get("auth")), None)
+        if provider is None and self.model_type == "official":
+            provider = next((dict(item) for item in saved.get("providers", []) if str(item.get("provider_id", "")).startswith("official_") and item.get("auth")), None)
         if provider is None:
             raise RuntimeError("Bước 1: không tìm thấy provider LLM cho account đang chọn. Lưu API trước khi chạy thử.")
         from src.backend.api_config_service import get_llm_protocol
-        provider["llm_protocol"] = get_llm_protocol(provider_id, config_path=config_path) or (
+        provider["llm_protocol"] = get_llm_protocol(str(provider.get("provider_id", provider_id)), config_path=config_path) or (
             "anthropic_messages" if str(provider.get("base_url", "")).rstrip("/").lower().endswith("/messages")
             else "openai_chat_completions"
         )
         tts_provider = next((item for item in saved.get("providers", []) if item.get("provider_id") == self.tts_provider_id and "tts" in item.get("capability_groups", [])), None) if self.tts_provider_id else None
-        if tts_provider is None:
-            tts_provider = next((item for item in saved.get("providers", []) if item.get("vendor") == "openai" or item.get("source_type") == "third_party_gateway"), None)
         return {"provider": provider, "model": model}, tts_provider
 
     def generate_audio(self, *, genres=None, character=None, ending=None, chapter_count=None, voice=None, service=None, output_dir=None):
@@ -430,12 +617,15 @@ class DesktopAppController:
                 name, generator=profile_generator, on_warning=profile_warning_messages.append,
             ),
         )
-        # Chạy thử luôn tạo đúng một chương mẫu, bất kể số chương toàn dự án.
-        self.generated_script_text = ""
-        self.last_generation_request = None
+        # Chạy thử tạo một chương mới; giữ bản nháp cũ cho tới khi chương mới được lưu thành công.
+        previous_script = self.generated_script_text
+        previous_request = self.last_generation_request
+        previous_config = self.last_tts_config
         self.voice_output_path = ""
         request = {"genres": chosen_genres, "character": character or self.main_character,
-                   "ending": ending or self.ending, "chapter_count": 1, "voice": voice or self.voice_gender,
+                   "ending": ending or self.ending, "chapter_count": 1, "chapter_index": 1,
+                   "total_chapters": int(count), "arc_chapter_index": 1,
+                   "arc_total_chapters": None, "voice": voice or self.voice_gender,
                    "account": self.account_name, "creative_brief": self.creative_brief, "_step": "script",
                    "genre_profile": genre_profile}
         self.script_step_status, self.tts_step_status = "Đang chạy", "Chờ bước 1"
@@ -455,7 +645,8 @@ class DesktopAppController:
             context_enabled=self.context_agent_enabled, psychology_enabled=self.psychology_agent_enabled,
             consistency_enabled=False, summary_enabled=False, genre=", ".join(chosen_genres),
             character=request["character"], scene=request.get("scene", ""), emotion=request.get("emotion", ""),
-            chapter_count=count,
+            chapter_index=1, chapter_count=count, total_chapters=count,
+            arc_chapter_index=1, arc_total_chapters=None,
             genre_profile={"chapter_arc": genre_profile["chapter_arc"], "must_have_elements": genre_profile["must_have_elements"]})
         if profile_warning_messages:
             guidance["guidance"] = "\n".join(profile_warning_messages) + "\n" + guidance["guidance"]
@@ -467,6 +658,11 @@ class DesktopAppController:
                 "opening_hook": outline["opening_hook"],
                 "climax": outline["climax"],
                 "cliffhanger": outline["cliffhanger"],
+                "chapter_index": outline["chapter_index"],
+                "total_chapters": outline["total_chapters"],
+                "arc_chapter_index": outline["arc_chapter_index"],
+                "arc_total_chapters": outline["arc_total_chapters"],
+                "arc_mode": outline["arc_mode"],
                 "chapter_arc": genre_profile["chapter_arc"],
                 "must_have_elements": genre_profile["must_have_elements"],
             }
@@ -474,13 +670,25 @@ class DesktopAppController:
             request["pacing_modes"] = outline["pacing_modes"]
             request["target_word_range"] = outline["target_word_range"]
             request["arc_mode"] = outline["arc_mode"]
-        result = (service or self.generation_service)(
-            provider_config, request,
-            tts_config={"provider": tts_provider, "model": self.tts_model, "mode": self.tts_mode, "language": self.tts_language},
-            stage_callback=update_stage, output_dir=output_dir)
-        if not result.get("ok", True):
+        try:
+            result = (service or self.generation_service)(
+                provider_config, request,
+                tts_config={"provider": tts_provider, "model": self.tts_model, "mode": self.tts_mode,
+                            "language": self.tts_language, "base_url": self.tts_url,
+                            "default_voice": self.vieneu_default_voice,
+                            "voice_map": dict(self.vieneu_voice_map),
+                            "postprocess_preset": self.vieneu_preset},
+                stage_callback=update_stage, output_dir=output_dir)
+            if not result.get("ok", True):
+                raise RuntimeError("Bước 1: LLM không hoàn tất việc tạo kịch bản.")
+        except Exception:
+            self.generated_script_text = previous_script
+            self.last_generation_request = previous_request
+            self.last_tts_config = previous_config
             self.script_step_status = "Thất bại"
-            raise RuntimeError("Bước 1: LLM không hoàn tất việc tạo kịch bản.")
+            if previous_script:
+                self._persist_script_draft()
+            raise
         self.generated_script_text = str(result.get("script_text") or result.get("text") or "").strip()
         post_write_guidance = build_creative_guidance(
             request.get("creative_brief", ""), outline_enabled=False,
@@ -500,8 +708,17 @@ class DesktopAppController:
             (agent["notes"] for agent in post_write_guidance["agents"] if agent["agent"] == "consistency_review"), []
         )
         self.last_generation_request = {**request, "creative_guidance": request.get("creative_guidance", "")}
-        self.last_tts_config = {"provider": tts_provider, "model": self.tts_model, "mode": self.tts_mode, "language": self.tts_language}
+        self.last_tts_config = {
+            "provider": tts_provider, "model": self.tts_model, "mode": self.tts_mode,
+            "language": self.tts_language,
+            "base_url": self.tts_url or "http://localhost:8000", "default_voice": self.vieneu_default_voice,
+            "voice_map": dict(self.vieneu_voice_map), "postprocess_preset": self.vieneu_preset,
+        }
         self.last_tts_output_dir = output_dir
+        self.preview_remainder_text = ""
+        self.preview_audio_path = ""
+        self.voice_preview_approved = False
+        self._persist_script_draft()
         self.voice_output_path = ""
         self.generation_status = "Đã tạo kịch bản; chờ xuất voice." if self.generated_script_text else "Chưa tạo được kịch bản."
         if not self.generated_script_text:
@@ -509,62 +726,121 @@ class DesktopAppController:
             raise RuntimeError("Bước 1: LLM không trả về nội dung kịch bản.")
         return {**result, "ok": True, "script_text": self.generated_script_text, "script_only": True}
 
-    def export_voice(self, *, service=None, output_dir=None):
-        from pathlib import Path
+    def preview_voice(self, *, service=None, output_dir=None):
+        """Render and return a sentence-boundary voice preview, without losing the draft."""
         if not self.generated_script_text or not self.last_generation_request:
             self.tts_step_status = "Thất bại"
             raise RuntimeError("Bước 2: chưa có kịch bản; chạy Bước 1 trước.")
-        provider_config, tts_provider = self._generation_config()
-        tts_config = dict(self.last_tts_config or {"provider": tts_provider, "model": self.tts_model, "mode": self.tts_mode, "language": self.tts_language})
-        tts_config.update({"mode": self.tts_mode, "language": self.tts_language, "model": self.tts_model})
-        request = {**self.last_generation_request, "_step": "voice", "script_text": self.generated_script_text,
+        config, _tts_provider = self._generation_config()
+        tts_config = dict(self.last_tts_config or {})
+        self.voice_map = dict(self.vieneu_voice_map)
+        self.vieneu_preset = ""
+        tts_config.update({"mode": self.tts_mode, "language": self.tts_language, "model": self.tts_model,
+                           "base_url": self.tts_url or "http://localhost:8000",
+                           "default_voice": self.vieneu_default_voice, "voice_map": dict(self.voice_map),
+                           "postprocess_preset": ""})
+        request = {**self.last_generation_request, "_step": "voice_preview",
+                   "script_text": self.generated_script_text,
                    "voice": self.voice_gender or self.last_generation_request.get("voice", "Nữ")}
         self.tts_step_status = "Đang chạy"
         self.tts_progress = 0.0
-        def update_stage(stage, status):
-            if stage == "tts":
-                self.tts_step_status = {"running": "Đang chạy", "complete": "Hoàn tất", "failed": "Thất bại"}.get(status, status)
-                self.tts_progress = 1.0 if status == "complete" else 0.5 if status == "running" else 0.0
-                callback = getattr(self, "progress_callback", None)
-                if callback: callback(stage, status, self.tts_progress)
+        def update_preview_stage(stage, status):
+            if stage != "tts":
+                return
+            self.tts_step_status = {"running": "Đang chạy", "complete": "Chờ duyệt preview", "failed": "Thất bại"}.get(status, status)
+            self.tts_progress = 1.0 if status == "complete" else 0.5 if status == "running" else 0.0
+            callback = getattr(self, "progress_callback", None)
+            if callback:
+                callback(stage, status, self.tts_progress)
         try:
-            result = (service or self.generation_service)(
-                provider_config, request,
-                tts_config=tts_config,
-                stage_callback=update_stage, output_dir=output_dir if output_dir is not None else self.last_tts_output_dir)
+            result = (service or self.generation_service)(config, request, tts_config=tts_config,
+                stage_callback=update_preview_stage,
+                output_dir=output_dir if output_dir is not None else self.last_tts_output_dir)
+            if not result.get("ok", True) or not result.get("audio_path"):
+                raise RuntimeError("Bước 2: không tạo được voice preview.")
+            preview_path = Path(result["audio_path"]).expanduser().resolve()
+            if not preview_path.is_file() or preview_path.stat().st_size <= 0:
+                raise RuntimeError("Bước 2: voice preview không được tạo hoàn chỉnh (tệp bị thiếu hoặc 0 byte).")
+            self.preview_audio_path = str(preview_path)
+            self.preview_tts_mode = self.tts_mode
+            self.preview_voice_signature = {
+                "mode": self.tts_mode, "language": self.tts_language, "model": self.tts_model,
+                "base_url": self.tts_url, "voice_gender": self.voice_gender,
+                "voice_map": dict(self.vieneu_voice_map), "postprocess_preset": self.vieneu_preset,
+            }
+            self.preview_remainder_text = str(result.get("remainder_text") or "")
+            self.voice_preview_approved = False
+            self.voice_output_path = self.preview_audio_path
+            self.tts_step_status = "Chờ duyệt preview"
+            self._persist_script_draft()
+            return {**result, "audio_path": self.preview_audio_path, "preview_only": True}
         except Exception:
             self.tts_step_status = "Thất bại"
-            self.tts_progress = 0.0
-            callback = getattr(self, "progress_callback", None)
-            if callback: callback("tts", "failed", 0.0)
+            self._persist_script_draft()
             raise
-        audio_value = str(result.get("audio_path") or "").strip()
-        if not result.get("ok", True):
-            self.tts_step_status = "Thất bại"
-            self.tts_progress = 0.0
-            raise RuntimeError("Bước 2: TTS không hoàn tất; kiểm tra cấu hình, tệp và trạng thái voice.")
-        if not audio_value:
-            self.tts_step_status = "Thất bại"
-            self.tts_progress = 0.0
-            raise RuntimeError("Bước 2: nguồn TTS không trả về đường dẫn tệp voice.")
+
+    def approve_voice_preview(self, *, service=None, output_dir=None):
+        """Render remaining script only after explicit approval of the preview."""
+        if not self.preview_audio_path:
+            raise RuntimeError("Bước 2: hãy tạo voice preview trước khi xác nhận giọng.")
+        if self.preview_tts_mode and self.preview_tts_mode != self.tts_mode:
+            raise RuntimeError("Bước 2: nguồn TTS đã đổi sau preview; hãy tạo preview mới trước khi chốt giọng.")
+        signature = self.preview_voice_signature or {}
+        if signature and (signature.get("mode") != self.tts_mode or signature.get("language") != self.tts_language
+                or signature.get("model") != self.tts_model or signature.get("base_url") != self.tts_url
+                or signature.get("voice_gender") != self.voice_gender
+                or signature.get("voice_map") != self.vieneu_voice_map
+                or signature.get("postprocess_preset") != self.vieneu_preset):
+            raise RuntimeError("Bước 2: cấu hình giọng đổi sau preview; hãy tạo preview mới trước khi chốt.")
+        if not self.preview_remainder_text:
+            self.voice_preview_approved = True
+            self.tts_step_status = "Hoàn tất"
+            return {"ok": True, "audio_path": self.preview_audio_path, "preview_only": False}
+        if not Path(self.preview_audio_path).is_file():
+            raise RuntimeError("Bước 2: tệp voice preview không còn tồn tại; hãy tạo preview lại.")
+        config, _tts_provider = self._generation_config()
+        full_script = self.generated_script_text
+        preview_path_to_remove = Path(self.preview_audio_path)
+        from src.backend.vieneu_tts_provider import split_preview_text
+        _preview_text, _remainder_check = split_preview_text(full_script)
+        request = {**(self.last_generation_request or {}), "_step": "voice", "script_text": _remainder_check or self.preview_remainder_text,
+                   "voice": self.voice_gender or "Nữ"}
+        tts_config = dict(self.last_tts_config or {})
+        tts_config.update({"mode": self.tts_mode, "language": self.tts_language, "model": self.tts_model,
+                           "base_url": self.tts_url or "http://localhost:8000", "default_voice": self.vieneu_default_voice,
+                           "voice_map": dict(self.vieneu_voice_map), "append_audio_path": self.preview_audio_path,
+                           "postprocess_preset": self.vieneu_preset})
+        self.tts_step_status = "Đang chạy"
         try:
-            audio_path = Path(audio_value).expanduser().resolve()
-            if not audio_path.is_file() or audio_path.stat().st_size <= 0:
-                self.tts_step_status = "Thất bại"
-                self.tts_progress = 0.0
-                raise RuntimeError("Bước 2: voice không được tạo hoàn chỉnh (tệp bị thiếu hoặc 0 byte).")
-        except RuntimeError:
-            raise
-        except (OSError, TypeError, ValueError):
+            result = (service or self.generation_service)(config, request, tts_config=tts_config,
+                stage_callback=lambda stage, status: setattr(self, "tts_step_status", {
+                    "running": "Đang chạy", "complete": "Hoàn tất", "failed": "Thất bại"}.get(status, status))
+                if stage == "tts" else None,
+                output_dir=output_dir if output_dir is not None else self.last_tts_output_dir)
+            if not result.get("ok", True) or not result.get("audio_path"):
+                raise RuntimeError("Bước 2: không hoàn tất phần voice còn lại.")
+            final_audio_path = Path(result["audio_path"]).expanduser().resolve()
+            self.voice_output_path = str(final_audio_path)
+            self.preview_audio_path = self.voice_output_path
+            try:
+                if preview_path_to_remove.resolve() != final_audio_path:
+                    preview_path_to_remove.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.preview_remainder_text = ""
+            self.voice_preview_approved = True
+            self.tts_step_status = "Hoàn tất"
+            self._persist_script_draft()
+            return {**result, "audio_path": self.voice_output_path, "ok": True}
+        except Exception:
+            self.generated_script_text = full_script
+            self._persist_script_draft()
             self.tts_step_status = "Thất bại"
-            self.tts_progress = 0.0
-            raise RuntimeError("Bước 2: không thể truy cập tệp voice vừa tạo; kiểm tra thư mục dữ liệu hoặc tạo lại.") from None
-        self.voice_output_path = str(audio_path)
-        self.tts_step_status = "Hoàn tất"
-        self.tts_progress = 1.0
-        callback = getattr(self, "progress_callback", None)
-        if callback: callback("tts", "complete", 1.0)
-        return {**result, "audio_path": self.voice_output_path, "ok": True}
+            raise
+
+    def export_voice(self, *, service=None, output_dir=None):
+        """Compatibility entry point: exporting always begins with a preview gate."""
+        return self.preview_voice(service=service, output_dir=output_dir)
 
     def set_image_mode(self, mode, *, static_image_path=None):
         if mode not in IMAGE_MODES:
@@ -865,9 +1141,11 @@ class DesktopAppController:
             self.gateway_protocol = "anthropic_messages"
         elif protocol in {"openai_chat_completions", "anthropic_messages"}:
             self.gateway_protocol = protocol
-        # Keep the entered value only in process memory until backend migrates
-        # pasted credentials into the OS credential store.
-        self.gateway_secret_ref = secret_ref.strip()
+        # A blank secret field means keep the existing secure reference for a
+        # configured provider. New providers still require a secret reference.
+        entered_secret_ref = secret_ref.strip()
+        if entered_secret_ref or not self.gateway_configured:
+            self.gateway_secret_ref = entered_secret_ref
 
     def select_official_llm(self, llm):
         catalog = self.official_catalog
@@ -929,9 +1207,21 @@ class DesktopAppController:
         if not normalized_url:
             return {"ok": False, "error": "URL API bên thứ 3 không hợp lệ; cần http:// hoặc https:// và host hợp lệ."}
         self.gateway_url = normalized_url
+        config_file = config_path or self.api_config_path or get_writable_config_path()
+        if not self.gateway_secret_ref.strip() and self.gateway_configured:
+            # Backfill the protected reference from the persisted provider when
+            # older controller instances have not loaded it into memory.
+            try:
+                import json
+                saved = json.loads(config_file.read_text(encoding="utf-8"))
+                provider_id = getattr(self, "gateway_provider_id", "third_party_gateway")
+                provider = next((item for item in saved.get("providers", []) if item.get("provider_id") == provider_id), None)
+                auth = provider.get("auth", {}) if isinstance(provider, dict) else {}
+                self.gateway_secret_ref = auth.get("secret_ref", "") if isinstance(auth, dict) else ""
+            except (OSError, ValueError, TypeError):
+                self.gateway_secret_ref = ""
         if not self.gateway_model.strip() or not self.gateway_secret_ref.strip():
-            return {"ok": False, "error": "Cần URL, model và secret_ref hợp lệ; không nhập API key thô."}
-        config_file = config_path or self.api_config_path
+            return {"ok": False, "error": "Cần URL, model và secret_ref hợp lệ; nhập secret_ref nếu cấu hình cũ không còn khả dụng."}
         result = save_api_provider({
             "provider_id": getattr(self, "gateway_provider_id", "third_party_gateway"), "display_name": f"Gateway · {self.gateway_account_name}",
             "vendor": "custom_gateway", "source_type": "third_party_gateway", "base_url": self.gateway_url,
@@ -1285,10 +1575,12 @@ class VideDesktopApp:
         self._status_badge(row, f"{len(self.controller.account_names)} profile", "info").pack(side="right")
         ctk.CTkLabel(acct, text="Tất cả API key đều được ẩn và lưu dưới dạng tham chiếu an toàn (env: / secretstore:).", font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
 
+        tts_ready = bool(self.controller.tts_url) if self.controller.tts_mode == "vieneu" else bool(self.controller.tts_configured)
+        tts_label = {"vieneu": "VieNeu-TTS (Local API)", "gtts": "gTTS (qua Internet)", "custom": "Endpoint riêng /audio/speech"}.get(self.controller.tts_mode, "VieNeu-TTS (Local API)")
         items = [
             ("LLM chính hãng", f"{self.controller.official_llm} · {self.controller.official_model}", self.controller.official_configured, "official"),
             ("Gateway bên thứ ba", self.controller.gateway_url or "Chưa đặt URL", self.controller.gateway_configured, "gateway"),
-            ("TTS riêng (/audio/speech)", self.controller.tts_url or f"Chế độ hiện tại: {self.controller.tts_mode}", self.controller.tts_configured, None),
+            ("Nguồn Voice / TTS", f"{tts_label} · {self.controller.tts_url or 'URL chưa đặt'}", tts_ready, None),
         ]
         for title, detail, ready, section in items:
             card = self._card(scroll)
@@ -1323,11 +1615,13 @@ class VideDesktopApp:
         prefs = self._card(scroll)
         prefs.pack(fill="x", pady=(0, LAYOUT.gap))
         ctk.CTkLabel(prefs, text="Thiết lập nhanh (tự động lưu)", font=make_font("subheading"), text_color=self.colors["text"]).pack(anchor="w", padx=LAYOUT.pad_md, pady=(LAYOUT.pad_md, LAYOUT.pad_xs))
-        mode_map = {"default": "Dùng nguồn mặc định khả dụng", "gtts": "gTTS (qua Internet)", "free": "TTS free (cục bộ)", "custom": "Endpoint riêng /audio/speech"}
-        quick_mode = ctk.StringVar(value=mode_map.get(self.controller.tts_mode, mode_map["default"]))
-        ctk.CTkOptionMenu(prefs, values=list(mode_map.values()), variable=quick_mode, command=lambda v: self.controller.save_audio_preferences(mode=next((k for k, lbl in mode_map.items() if lbl == v), "default"))).pack(fill="x", padx=LAYOUT.pad_md, pady=4)
+        mode_map = {"vieneu": "VieNeu-TTS (Local API)", "gtts": "gTTS (qua Internet)", "custom": "Endpoint riêng /audio/speech"}
+        quick_mode = ctk.StringVar(value=mode_map.get(self.controller.tts_mode, mode_map["vieneu"]))
+        ctk.CTkOptionMenu(prefs, values=list(mode_map.values()), variable=quick_mode,
+            command=lambda value: self.controller.save_audio_preferences(mode=next(key for key, label in mode_map.items() if label == value))).pack(fill="x", padx=LAYOUT.pad_md, pady=4)
         quick_voice = ctk.StringVar(value=self.controller.voice_gender)
-        ctk.CTkSegmentedButton(prefs, values=["Nam", "Nữ"], variable=quick_voice, command=lambda v: self.controller.save_audio_preferences(voice=v)).pack(anchor="w", padx=LAYOUT.pad_md, pady=(4, LAYOUT.pad_md))
+        ctk.CTkSegmentedButton(prefs, values=["Nam", "Nữ"], variable=quick_voice,
+            command=lambda value: self.controller.save_audio_preferences(voice=value)).pack(anchor="w", padx=LAYOUT.pad_md, pady=(4, LAYOUT.pad_md))
         self._button(prefs, "Mở trình phát & xuất voice →", lambda: self._navigate("settings"), "primary").pack(anchor="w", padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
 
     def _view_gateway_automation(self, page):
@@ -1364,8 +1658,10 @@ class VideDesktopApp:
         self._filter_logs()
 
     def _log(self, level, message):
+        logging_method = getattr(logging, {"INFO": "info", "WARN": "warning", "ERROR": "error"}.get(level, "info"))
+        logging_method("%s", str(message))
         safe = str(message).split("Traceback (most recent call last):", 1)[0].strip()
-        for name in ("secret_ref", "official_ref_entry", "tts_secret_entry", "image_api_secret", "social_api_secret"):
+        for name in ("secret_ref", "official_ref_entry", "vieneu_secret_entry", "image_api_secret", "social_api_secret"):
             widget = getattr(self, name, None)
             try:
                 secret = widget.get().strip()
@@ -1373,6 +1669,8 @@ class VideDesktopApp:
             except Exception: pass
         if "Traceback" in safe or "API key" in safe or "secret" in safe.lower(): safe = "Đã xảy ra lỗi; hãy kiểm tra cấu hình và thử lại."
         line = f"{level}  {safe}"
+        if not hasattr(self, "_log_records"):
+            self._log_records = []
         self._log_records.append((level, line))
         if hasattr(self, "log_box"): self._filter_logs()
         if hasattr(self, "status_label"): self.status_label.configure(text=safe[:160])
@@ -1582,33 +1880,66 @@ class VideDesktopApp:
         self.export_voice_button._vide_variant = "secondary"
         self.export_voice_button.pack(anchor="w", padx=16, pady=(0, 8))
         self._label(right, "Voice / TTS · độc lập với LLM")
-        mode_labels = {"default": "Dùng nguồn mặc định khả dụng", "gtts": "gTTS (qua Internet)", "free": "TTS free (cục bộ)", "custom": "Endpoint riêng /audio/speech"}
-        self.tts_mode = ctk.StringVar(value=mode_labels.get(self.controller.tts_mode, mode_labels["default"]))
-        ctk.CTkOptionMenu(right, values=["Dùng nguồn mặc định khả dụng", "gTTS (qua Internet)", "TTS free (cục bộ)", "Endpoint riêng /audio/speech"], variable=self.tts_mode, command=self._tts_mode_changed).pack(fill="x", padx=16, pady=3)
+        mode_labels = {"vieneu": "VieNeu-TTS (Local API)", "gtts": "gTTS (qua Internet)", "custom": "Endpoint riêng /audio/speech"}
+        self.tts_mode = ctk.StringVar(value=mode_labels.get(self.controller.tts_mode, mode_labels["vieneu"]))
+        ctk.CTkOptionMenu(right, values=list(mode_labels.values()), variable=self.tts_mode, command=self._tts_mode_changed).pack(fill="x", padx=16, pady=3)
         language_labels = {"vi": "Tiếng Việt · vi", "en": "English · en", "fr": "Français · fr", "ja": "日本語 · ja", "ko": "한국어 · ko", "zh-CN": "中文 · zh-CN", "es": "Español · es", "de": "Deutsch · de"}
         self.tts_language = ctk.StringVar(value=language_labels.get(self.controller.tts_language, "Tiếng Việt · vi"))
         ctk.CTkOptionMenu(right, values=list(language_labels.values()), variable=self.tts_language, command=self._tts_language_changed).pack(fill="x", padx=16, pady=(2, 4))
-        self.tts_free_status = ctk.CTkLabel(right, text="TTS free: phát hiện engine khi chạy thử.", text_color=self.colors["muted"])
-        self.tts_free_status.pack(anchor="w", padx=16, pady=(0, 3))
         self.tts_config_panel = self._card(right, elevated=True, corner_radius=10)
-        self.tts_url_entry = ctk.CTkEntry(self.tts_config_panel, placeholder_text="URL TTS (base URL, endpoint /audio/speech)"); self.tts_url_entry.pack(fill="x", padx=8, pady=(8, 3))
-        self.tts_model_entry = ctk.CTkEntry(self.tts_config_panel, placeholder_text="Model TTS (mặc định tts-1)"); self.tts_model_entry.insert(0, self.controller.tts_model); self.tts_model_entry.pack(fill="x", padx=8, pady=3)
-        self.tts_secret_entry = ctk.CTkEntry(self.tts_config_panel, placeholder_text="API key hoặc secret_ref riêng cho TTS", show="•"); self.tts_secret_entry.pack(fill="x", padx=8, pady=3)
-        self._button(self.tts_config_panel, "Lưu nguồn Voice / TTS an toàn", self._save_tts, "secondary").pack(anchor="w", padx=8, pady=4)
-        self.tts_status = ctk.CTkLabel(self.tts_config_panel, text="TTS riêng chưa cấu hình", text_color=self.colors["muted"]); self.tts_status.pack(anchor="w", padx=8, pady=(0, 6))
+        ctk.CTkLabel(self.tts_config_panel, text="API URL", text_color=self.colors["muted"]).pack(anchor="w", padx=8, pady=(7, 0))
+        self.tts_url_entry = ctk.CTkEntry(self.tts_config_panel, placeholder_text="http://localhost:8000 hoặc URL /audio/speech")
+        self.tts_url_entry.insert(0, self.controller.tts_url)
+        self.tts_url_entry.pack(fill="x", padx=8, pady=(2, 3))
+        self._button(self.tts_config_panel, "Lưu + Tải danh sách giọng", self._save_and_load_tts, "secondary").pack(anchor="w", padx=8, pady=4)
+        self.tts_status = ctk.CTkLabel(self.tts_config_panel, text="VieNeu-TTS sẵn sàng · http://localhost:8000" if self.controller.tts_mode == "vieneu" and self.controller.tts_url else "", text_color="#36a269" if self.controller.tts_mode == "vieneu" and self.controller.tts_url else self.colors["muted"])
+        self.tts_status.pack(anchor="w", padx=8, pady=(0, 6))
         self.tts_config_panel.pack(fill="x", padx=14, pady=(0, 5))
-        self._label(right, "Chọn voice · giọng xuất")
+        self._label(right, "Phân vai VieNeu-TTS")
+        self.vieneu_panel = self._card(right, elevated=True, corner_radius=10)
+        self.vieneu_voice_options = ["(chưa tải)"]
+        self.vieneu_voice_menus = {}
+        for speaker in ("narrator", "nam", "hanh"):
+            row = ctk.CTkFrame(self.vieneu_panel, fg_color="transparent")
+            row.pack(fill="x", padx=8, pady=2)
+            ctk.CTkLabel(row, text=speaker, width=90, anchor="w", text_color=self.colors["muted"]).pack(side="left")
+            var = ctk.StringVar(value=self.controller.vieneu_voice_map.get(speaker, ""))
+            menu = ctk.CTkOptionMenu(row, values=self.vieneu_voice_options, variable=var)
+            menu.pack(side="left", fill="x", expand=True)
+            self.vieneu_voice_menus[speaker] = (var, menu)
+        self.vieneu_panel.pack(fill="x", padx=14, pady=4)
+        self.vieneu_advanced = ctk.CTkFrame(self.tts_config_panel, fg_color="transparent")
+        self.vieneu_advanced_open = False
+        self.vieneu_advanced_toggle = self._button(self.tts_config_panel, "▸ Nâng cao", self._toggle_vieneu_advanced, "ghost")
+        self.vieneu_advanced_toggle.pack(anchor="w", padx=8, pady=3)
+        self.vieneu_default_entry = ctk.CTkEntry(self.vieneu_advanced, placeholder_text="Model · vieneu-tts")
+        self.vieneu_default_entry.insert(0, self.controller.vieneu_model if self.controller.tts_mode == "vieneu" else self.controller.tts_custom_model)
+        self.vieneu_default_entry.pack(fill="x", padx=8, pady=2)
+        self.vieneu_secret_entry = ctk.CTkEntry(self.vieneu_advanced, placeholder_text="API key/secret_ref (tùy chọn)", show="•")
+        self.vieneu_secret_entry.pack(fill="x", padx=8, pady=2)
+        self.vieneu_add_label = ctk.CTkEntry(self.vieneu_advanced, placeholder_text="Nhãn hiển thị")
+        self.vieneu_add_voice_entry = ctk.CTkEntry(self.vieneu_advanced, placeholder_text="Voice ID trên server")
+        self.vieneu_add_ref = ctk.CTkEntry(self.vieneu_advanced, placeholder_text="ref_audio tùy chọn (.wav/.mp3)")
+        for entry in (self.vieneu_add_label, self.vieneu_add_voice_entry, self.vieneu_add_ref): entry.pack(fill="x", padx=8, pady=2)
+        self._button(self.vieneu_advanced, "Thêm giọng", self._vieneu_add_voice, "secondary").pack(anchor="w", padx=8, pady=3)
+        if self.controller.tts_mode != "vieneu": self.vieneu_panel.pack_forget()
+        self.vieneu_preset_var = ctk.StringVar(value=self.controller.vieneu_preset or "Không hậu kỳ")
+        self._label(right, "Hậu kỳ âm thanh (FFmpeg preset)")
+        ctk.CTkOptionMenu(right, values=["Không hậu kỳ", "warm_story", "dark_thriller"], variable=self.vieneu_preset_var,
+            command=lambda value: self.controller.save_audio_preferences(vieneu_preset="" if value == "Không hậu kỳ" else value)).pack(fill="x", padx=16, pady=3)
         self.voice = ctk.StringVar(value=self.controller.voice_gender)
-        ctk.CTkSegmentedButton(right, values=["Nam", "Nữ"], variable=self.voice, command=self._voice_changed).pack(anchor="center", padx=16, pady=4)
         ctk.CTkLabel(right, text="Ngôn ngữ TTS và voice được giữ khi chuyển trang / mở lại ứng dụng.", font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", padx=16, pady=(0, 3))
         player = self._card(right, elevated=True, corner_radius=14); player.pack(fill="x", padx=14, pady=(6, 10))
-        ctk.CTkLabel(player, text="Nghe thử · 00:27–00:30", font=make_font("subheading"), text_color=self.colors["text"]).pack(pady=(10, 2))
+        ctk.CTkLabel(player, text="Nghe thử giọng · khoảng 27–30 giây", font=make_font("subheading"), text_color=self.colors["text"]).pack(pady=(10, 2))
         self.progress = ctk.CTkProgressBar(player); self.progress.pack(fill="x", padx=16, pady=7)
         self.progress.set(self.controller.preview_position_seconds / 30)
         player_controls = ctk.CTkFrame(player, fg_color="transparent"); player_controls.pack(pady=4)
         self.preview_button = self._button(player_controls, self._preview_icon(), self._toggle_preview, "primary", width=58, height=44)
         self.preview_button.pack(side="left", padx=4)
         self._button(player_controls, "■ Dừng", self._stop_preview, "secondary", width=86, height=40).pack(side="left", padx=4)
+        self._button(player_controls, "Tạo preview giọng", self._export_voice, "secondary").pack(side="left", padx=4)
+        self.approve_preview_button = self._button(player_controls, "Chốt giọng & render phần còn lại", self._approve_voice_preview, "primary", state="disabled")
+        self.approve_preview_button.pack(side="left", padx=4)
         self.voice_player = None
         self.preview_label = ctk.CTkLabel(player, text=self._preview_text(), text_color=self.colors["muted"]); self.preview_label.pack(pady=(2, 10))
         self.tts_progress_bar = ctk.CTkProgressBar(self.page)
@@ -1645,6 +1976,9 @@ class VideDesktopApp:
     def _render_model_picker(self, parent):
         self._label(parent, "Viết kịch bản (LLM)")
         self.model_type_var = ctk.StringVar(value=self.controller.model_type)
+        if self.controller.model_type == "third_party_gateway" and not self.controller.api_section:
+            self.controller.model_type = "official"
+            self.model_type_var.set("official")
         self.official_toggle = ctk.CTkButton(parent, text="＋ API chính hãng", anchor="w", command=lambda: self._toggle_api_section("official"))
         self.official_toggle.pack(fill="x", padx=14, pady=(4, 2))
         self.official_panel = ctk.CTkFrame(parent, fg_color=self.colors["soft"], corner_radius=10)
@@ -1658,15 +1992,17 @@ class VideDesktopApp:
         self.gateway_account_menu = ctk.CTkOptionMenu(gateway_account_row, values=[*self.controller.account_names, "+ Account mới..."], variable=self.gateway_account_var, command=self._gateway_account_changed, width=180)
         self.gateway_account_menu.pack(side="left")
         self.url = ctk.CTkEntry(self.gateway, placeholder_text="URL API (https://…)"); self.url.pack(fill="x", padx=8, pady=(2, 4))
-        if self.controller.gateway_url: self.url.insert(0, self.controller.gateway_url)
+        if self.controller.gateway_url and hasattr(self.url, "insert"): self.url.insert(0, self.controller.gateway_url)
         self.protocol_var = ctk.StringVar(value="Messages API (/messages)" if self.controller.gateway_protocol == "anthropic_messages" else "OpenAI Chat Completions")
         ctk.CTkOptionMenu(self.gateway, values=["OpenAI Chat Completions", "Messages API (/messages)"], variable=self.protocol_var,
                           command=self._gateway_protocol_changed).pack(fill="x", padx=8, pady=4)
         self.model_name = ctk.CTkEntry(self.gateway, placeholder_text="Model"); self.model_name.pack(fill="x", padx=8, pady=4)
-        if self.controller.gateway_model: self.model_name.insert(0, self.controller.gateway_model)
-        self.secret_ref = ctk.CTkEntry(self.gateway, placeholder_text="Dán API key hoặc nhập secret_ref", show="•"); self.secret_ref.pack(fill="x", padx=8, pady=4)
+        if self.controller.gateway_model and hasattr(self.model_name, "insert"): self.model_name.insert(0, self.controller.gateway_model)
+        self.secret_ref = ctk.CTkEntry(self.gateway, placeholder_text="API key/secret_ref (để trống nếu chỉ sửa URL/model)", show="•"); self.secret_ref.pack(fill="x", padx=8, pady=4)
         ctk.CTkButton(self.gateway, text="Lưu API bên thứ 3", command=self._save_gateway).pack(anchor="w", padx=8, pady=(2, 4))
-        self.gateway_status = ctk.CTkLabel(self.gateway, text="", text_color=self.colors["muted"]); self.gateway_status.pack(anchor="w", padx=8, pady=(0, 7))
+        gateway_status_text = "Đã cấu hình; secret được giữ an toàn." if self.controller.gateway_configured else ""
+        gateway_status_color = "#36a269" if self.controller.gateway_configured else self.colors["muted"]
+        self.gateway_status = ctk.CTkLabel(self.gateway, text=gateway_status_text, text_color=gateway_status_color); self.gateway_status.pack(anchor="w", padx=8, pady=(0, 7))
         self._apply_api_section()
 
     def _render_official_fields(self, parent):
@@ -1699,24 +2035,142 @@ class VideDesktopApp:
         self.controller.save_audio_preferences(language=str(value).rsplit("·", 1)[-1].strip())
 
     def _tts_mode_changed(self, value):
-        mode = "gtts" if value == "gTTS (qua Internet)" else "free" if value == "TTS free (cục bộ)" else "custom" if value == "Endpoint riêng /audio/speech" else "default"
+        labels = {"VieNeu-TTS (Local API)": "vieneu", "gTTS (qua Internet)": "gtts", "Endpoint riêng /audio/speech": "custom"}
+        mode = labels.get(value, "vieneu")
         self.controller.save_audio_preferences(mode=mode)
-        if hasattr(self, "tts_free_status"):
-            if self.controller.tts_mode == "gtts":
-                self.tts_free_status.configure(text="gTTS cần Internet; dùng giọng/ngôn ngữ đã chọn và có giới hạn thời gian.", text_color=self.colors["muted"])
-            else:
-                self.tts_free_status.configure(text="TTS free dùng engine cục bộ khả dụng (Windows SAPI hoặc edge-tts).", text_color=self.colors["muted"])
-        if value == "Endpoint riêng /audio/speech":
-            self.tts_config_panel.pack(fill="x", padx=14, pady=(0, 5))
+        if mode == "gtts":
+            self.controller.save_audio_preferences(language=self.tts_language.get().rsplit("·", 1)[-1].strip())
+        if mode == "vieneu":
+            self.tts_status.configure(text=f"VieNeu-TTS được chọn · {self.controller.tts_url or 'http://localhost:8000'}", text_color="#36a269")
+        elif mode == "gtts":
+            self.tts_status.configure(text="gTTS cần kết nối Internet.", text_color=self.colors["muted"])
+            self.tts_url_entry.delete(0, "end")
+            self.tts_url_entry.insert(0, self.controller.vieneu_url or "http://localhost:8000")
         else:
-            self.tts_config_panel.pack_forget()
+            self.tts_status.configure(text="Endpoint riêng yêu cầu URL, model và secret_ref đã lưu.", text_color=self.colors["muted"])
+        if mode == "vieneu":
+            self.tts_url_entry.delete(0, "end")
+            self.tts_url_entry.insert(0, self.controller.vieneu_url or "http://localhost:8000")
+            self.vieneu_panel.pack(fill="x", padx=14, pady=4)
+        elif mode == "custom":
+            self.tts_url_entry.delete(0, "end")
+            self.tts_url_entry.insert(0, self.controller.tts_custom_url or "")
+            self.vieneu_panel.pack_forget()
+        else:
+            self.vieneu_panel.pack_forget()
+
+    def _toggle_vieneu_advanced(self):
+        self.vieneu_advanced_open = not self.vieneu_advanced_open
+        if self.vieneu_advanced_open:
+            self.vieneu_advanced.pack(fill="x", padx=4, pady=3)
+            self.vieneu_advanced_toggle.configure(text="▾ Nâng cao")
+        else:
+            self.vieneu_advanced.pack_forget()
+            self.vieneu_advanced_toggle.configure(text="▸ Nâng cao")
+        return self.vieneu_advanced_open
+
+    def _save_and_load_tts(self):
+        entered_url = self.tts_url_entry.get().strip()
+        if self.controller.tts_mode == "vieneu":
+            entered_url = entered_url or "http://localhost:8000"
+            self.controller.vieneu_url = entered_url
+            model_widget = getattr(self, "vieneu_default_entry", None)
+            self.controller.vieneu_model = (model_widget.get().strip() if model_widget is not None else self.controller.vieneu_model) or "vieneu-tts"
+            self.controller.tts_model = self.controller.vieneu_model
+            self.controller.tts_url = entered_url
+            self.controller.save_audio_preferences(mode="vieneu", vieneu_base_url=self.controller.tts_url, vieneu_model=self.controller.tts_model,
+                vieneu_voice_map={key: pair[0].get() for key, pair in self.vieneu_voice_menus.items()},
+                vieneu_default_voice=self.controller.vieneu_default_voice,
+                vieneu_preset="" if self.vieneu_preset_var.get() == "Không hậu kỳ" else self.vieneu_preset_var.get())
+            self.tts_status.configure(text=f"VieNeu-TTS đã lưu · {self.controller.tts_url}", text_color="#36a269")
+            try:
+                self._vieneu_load_voices()
+            except Exception:
+                self.tts_status.configure(text=f"URL đã lưu; server chưa trả danh sách giọng · {self.controller.tts_url}", text_color=self.colors["muted"])
+            return True
+        if self.controller.tts_mode == "gtts":
+            self.controller.save_audio_preferences(mode="gtts", language=self.tts_language.get().rsplit("·", 1)[-1].strip())
+            self.tts_status.configure(text="gTTS preferences đã lưu; không cần API key riêng.", text_color="#36a269")
+            return True
+        if self.controller.tts_mode == "custom":
+            if entered_url:
+                self.controller.tts_custom_url = entered_url
+            self.controller.tts_url = self.controller.tts_custom_url
+            custom_model_widget = getattr(self, "vieneu_default_entry", None)
+            self.controller.tts_custom_model = (custom_model_widget.get().strip() if custom_model_widget is not None else self.controller.tts_custom_model) or "tts-1"
+            self.controller.tts_model = self.controller.tts_custom_model
+            return self._save_tts()
+        return False
+
+    def _vieneu_load_voices(self):
+        from src.backend.vieneu_tts_provider import list_voices
+        base = self.tts_url_entry.get().strip() or "http://localhost:8000"
+        voices = list_voices(base)
+        options = [str(item.get("id", item.get("voice", ""))) for item in voices if item.get("id") or item.get("voice")]
+        self.vieneu_voice_options = options or ["(chưa có giọng)"]
+        for speaker, (var, menu) in self.vieneu_voice_menus.items():
+            menu.configure(values=self.vieneu_voice_options)
+            if var.get() not in self.vieneu_voice_options: var.set(self.vieneu_voice_options[0])
+        self.controller.save_audio_preferences(vieneu_base_url=base, vieneu_voice_map={k: v[0].get() for k, v in self.vieneu_voice_menus.items()})
+        return voices
+
+    def _vieneu_add_voice(self):
+        from src.backend.vieneu_tts_provider import add_voice
+        label = self.vieneu_add_label.get().strip()
+        voice = self.vieneu_add_voice_entry.get().strip()
+        ref_audio = self.vieneu_add_ref.get().strip() or None
+        if not label or not voice:
+            self.tts_status.configure(text="Nhập nhãn và Voice ID trước khi thêm.", text_color="#d34b52")
+            return False
+        add_voice(re.sub(r"[^a-zA-Z0-9_.-]+", "_", label).strip("_").lower(), voice, label, ref_audio)
+        self._vieneu_load_voices()
+        self.tts_status.configure(text=f"Đã thêm giọng: {label}", text_color="#36a269")
+        return True
 
     def _save_tts(self):
-        self.controller.tts_url = self.tts_url_entry.get().strip()
-        self.controller.tts_model = self.tts_model_entry.get().strip() or "tts-1"
-        self.controller.tts_secret_ref = self.tts_secret_entry.get().strip()
-        if not self.controller.tts_url or not self.controller.tts_secret_ref:
-            self.tts_status.configure(text="Cần URL và API key/secret_ref; key được lưu an toàn.", text_color="#d34b52")
+        entered_url = self.tts_url_entry.get().strip()
+        if self.controller.tts_mode == "vieneu":
+            entered_url = entered_url or "http://localhost:8000"
+            model_widget = getattr(self, "vieneu_default_entry", None)
+            vieneu_model = (model_widget.get().strip() if model_widget is not None else self.controller.vieneu_model) or "vieneu-tts"
+            self.controller.vieneu_model = vieneu_model
+            self.controller.tts_model = vieneu_model
+            self.controller.save_audio_preferences(
+                mode="vieneu", vieneu_base_url=entered_url or "http://localhost:8000", vieneu_model=vieneu_model,
+                vieneu_voice_map={key: value[0].get() for key, value in self.vieneu_voice_menus.items()},
+                vieneu_default_voice=self.controller.vieneu_default_voice,
+                vieneu_preset="" if self.vieneu_preset_var.get() == "Không hậu kỳ" else self.vieneu_preset_var.get())
+            self.tts_status.configure(text=f"Đã lưu cấu hình VieNeu-TTS · {self.controller.tts_url}", text_color="#36a269")
+            return True
+        if not self.controller.tts_custom_url:
+            self.controller.tts_custom_url = entered_url
+        else:
+            self.controller.tts_custom_url = entered_url or self.controller.tts_custom_url
+        self.controller.tts_url = self.controller.tts_custom_url
+        model_widget = getattr(self, "vieneu_default_entry", None)
+        self.controller.tts_custom_model = (model_widget.get().strip() if model_widget is not None else self.controller.tts_custom_model) or "tts-1"
+        self.controller.tts_model = self.controller.tts_custom_model
+        entered_secret_ref = self.vieneu_secret_entry.get().strip()
+        # Keep the saved secret reference when the user only edits URL/model.
+        if entered_secret_ref:
+            self.controller.tts_secret_ref = entered_secret_ref
+        elif not self.controller.tts_configured:
+            self.controller.tts_secret_ref = ""
+        if not self.controller.tts_url:
+            self.tts_status.configure(text="Cần URL endpoint hợp lệ.", text_color="#d34b52")
+            return
+        if not self.controller.tts_secret_ref and self.controller.tts_provider_id:
+            try:
+                import json
+                config_path = self.controller.api_config_path or get_writable_config_path()
+                saved_config = json.loads(config_path.read_text(encoding="utf-8"))
+                saved_provider = next((item for item in saved_config.get("providers", []) if item.get("provider_id") == self.controller.tts_provider_id), None)
+                auth = saved_provider.get("auth", {}) if isinstance(saved_provider, dict) else {}
+                self.controller.tts_secret_ref = str(auth.get("secret_ref", "")) if isinstance(auth, dict) else ""
+            except (OSError, ValueError, TypeError):
+                self.controller.tts_secret_ref = ""
+        if not self.controller.tts_secret_ref:
+            self.tts_status.configure(text="Cần API key/secret_ref đã lưu cho Endpoint riêng.", text_color="#d34b52")
             return
         from tkinter import messagebox
         if self.controller.tts_configured and not messagebox.askyesno("Ghi đè cấu hình", "Thay thế cấu hình TTS đã lưu?", parent=self.root): return False
@@ -1731,7 +2185,10 @@ class VideDesktopApp:
         self.controller.tts_configured = bool(result.get("ok"))
         self.controller.tts_provider_id = result.get("provider_id", "") if result.get("ok") else ""
         if result.get("ok"):
-            self.tts_secret_entry.delete(0, "end")
+            self.controller.tts_custom_model = self.controller.tts_model
+            self.controller.tts_custom_url = self.controller.tts_url
+            self.controller.tts_secret_ref = result.get("secret_ref", self.controller.tts_secret_ref)
+            self.vieneu_secret_entry.delete(0, "end")
             self.tts_status.configure(text="Đã lưu nguồn TTS an toàn; secret không hiển thị.", text_color="#36a269")
         else:
             self.tts_status.configure(text=result.get("error", "Không lưu được cấu hình TTS."), text_color="#d34b52")
@@ -1746,11 +2203,36 @@ class VideDesktopApp:
         if value == "+ Account mới...":
             import tkinter.simpledialog as simpledialog
             value = simpledialog.askstring("Account API bên thứ 3", "Tên account gateway mới:", parent=self.root)
-            if not value: return
+            if not value or not value.strip():
+                self.gateway_account_var.set(self.controller.gateway_account_name)
+                return
         self.controller.save_gateway_account(value)
-        self.gateway_account_var.set(value)
-        self.official_account_var.set(value)
-        self.gateway_account_menu.configure(values=[*self.controller.account_names, "+ Account mới..."])
+        self.gateway_account_var.set(self.controller.gateway_account_name)
+        account_values = [*self.controller.account_names, "+ Account mới..."]
+        self.gateway_account_menu.configure(values=account_values)
+        if hasattr(self, "official_account_menu"):
+            self.official_account_menu.configure(values=account_values)
+        if hasattr(self, "url"):
+            self.url.delete(0, "end")
+            if self.controller.gateway_url:
+                self.url.insert(0, self.controller.gateway_url)
+        if hasattr(self, "model_name"):
+            self.model_name.delete(0, "end")
+            if self.controller.gateway_model:
+                self.model_name.insert(0, self.controller.gateway_model)
+        if hasattr(self, "protocol_var"):
+            self.protocol_var.set(
+                "Messages API (/messages)"
+                if self.controller.gateway_protocol == "anthropic_messages"
+                else "OpenAI Chat Completions"
+            )
+        if hasattr(self, "secret_ref"):
+            self.secret_ref.delete(0, "end")
+        if hasattr(self, "gateway_status"):
+            self.gateway_status.configure(
+                text="Đã cấu hình; secret được giữ an toàn." if self.controller.gateway_configured else "",
+                text_color="#36a269" if self.controller.gateway_configured else self.colors["muted"],
+            )
 
     def _official_account_changed(self, value):
         if value == "+ Account mới...":
@@ -1844,7 +2326,7 @@ class VideDesktopApp:
         result = self.controller.save_gateway_api()
         if result.get("ok"):
             self.secret_ref.delete(0, "end")
-        self.gateway_status.configure(text="Đã lưu API bên thứ 3 an toàn · key không hiển thị" if result.get("ok") else result.get("error", "Không lưu được API bên thứ 3"), text_color="#36a269" if result.get("ok") else "#d34b52")
+        self.gateway_status.configure(text="Đã lưu API bên thứ 3 an toàn · secret được giữ ẩn" if result.get("ok") else result.get("error", "Không lưu được API bên thứ 3"), text_color="#36a269" if result.get("ok") else "#d34b52")
 
     def _preview_icon(self): return "Ⅱ" if self.controller.preview_state in {"playing", "resumed"} else "▶"
     def _preview_text(self):
@@ -2014,8 +2496,14 @@ class VideDesktopApp:
         if hasattr(self, "summary_agent_var"):
             self.controller.summary_agent_enabled = bool(self.summary_agent_var.get())
         if getattr(self, "tts_mode", None) is not None:
-            selected_tts_mode = self.tts_mode.get()
-            self.controller.tts_mode = "gtts" if selected_tts_mode == "gTTS (qua Internet)" else "free" if selected_tts_mode == "TTS free (cục bộ)" else "custom" if selected_tts_mode == "Endpoint riêng /audio/speech" else "default"
+            labels = {"VieNeu-TTS (Local API)": "vieneu", "gTTS (qua Internet)": "gtts", "Endpoint riêng /audio/speech": "custom"}
+            self.controller.tts_mode = labels.get(self.tts_mode.get(), "vieneu")
+        url_entry = getattr(self, "tts_url_entry", None)
+        if url_entry is not None:
+            self.controller.tts_url = url_entry.get().strip() or "http://localhost:8000"
+        if self.controller.tts_mode == "vieneu" and hasattr(self, "vieneu_voice_menus"):
+            self.controller.vieneu_voice_map = {key: pair[0].get() for key, pair in self.vieneu_voice_menus.items()}
+            self.controller.vieneu_preset = "" if self.vieneu_preset_var.get() == "Không hậu kỳ" else self.vieneu_preset_var.get()
         if getattr(self, "model_type_var", None) is not None:
             self.controller.model_type = self.model_type_var.get()
         if self.controller.model_type == "third_party_gateway" and getattr(self, "secret_ref", None) is not None:
@@ -2036,13 +2524,28 @@ class VideDesktopApp:
             self._update_step_labels()
             if hasattr(self, "tts_progress_bar"):
                 self.tts_progress_bar.set(self.controller.tts_progress)
-            self.config_test_status.configure(text="Bước 1 hoàn tất: hãy xem bản thảo, sau đó bấm Xuất voice để chạy Bước 2.", text_color="#36a269")
+            self.config_test_status.configure(text="Bước 1 hoàn tất: bản thảo đã lưu; hãy tạo voice preview để duyệt giọng.", text_color="#36a269")
             if hasattr(self, "script_draft_button"):
                 self.script_draft_button.configure(state="normal")
             if hasattr(self, "export_voice_button"):
-                self.export_voice_button.configure(state="normal")
+                self.export_voice_button.configure(state="normal", text="Tạo preview giọng")
+            if hasattr(self, "approve_preview_button"):
+                self.approve_preview_button.configure(state="disabled", text="Chốt giọng & render phần còn lại")
             if hasattr(self, "preview_label"):
-                self.preview_label.configure(text="Kịch bản đã tạo · chưa xuất voice.")
+                self.preview_label.configure(text="Kịch bản đã tạo · chưa xuất voice preview.")
+            if hasattr(self, "voice"):
+                self.controller.voice_gender = self.voice.get()
+            if hasattr(self, "tts_mode"):
+                self.controller.tts_mode = {"VieNeu-TTS (Local API)": "vieneu", "gTTS (qua Internet)": "gtts", "Endpoint riêng /audio/speech": "custom"}.get(self.tts_mode.get(), self.controller.tts_mode)
+            if hasattr(self, "tts_url_entry"):
+                self.controller.tts_url = self.tts_url_entry.get().strip() or "http://localhost:8000"
+            if hasattr(self, "tts_language"):
+                self.controller.tts_language = self.tts_language.get().rsplit("·", 1)[-1].strip()
+            if hasattr(self, "vieneu_voice_menus"):
+                self.controller.vieneu_voice_map = {key: pair[0].get() for key, pair in self.vieneu_voice_menus.items()}
+            if hasattr(self, "vieneu_preset_var"):
+                self.controller.vieneu_preset = "" if self.vieneu_preset_var.get() == "Không hậu kỳ" else self.vieneu_preset_var.get()
+            self.controller._persist_script_draft()
             if hasattr(self, "run_test_button"):
                 self.run_test_button.configure(state="normal", text="Chạy thử · Bước 1")
             return {"ok": True, "mode": "script_only", "script_status": self.controller.script_step_status,
@@ -2131,50 +2634,109 @@ class VideDesktopApp:
             self.config_test_status.configure(text="Bước 2: hãy chạy Bước 1 để tạo kịch bản trước.", text_color="#d34b52")
             self._update_step_labels()
             return {"ok": False, "error": "Bước 2: hãy chạy Bước 1 để tạo kịch bản trước."}
+        self.controller.voice_gender = self.voice.get() if hasattr(self, "voice") else self.controller.voice_gender
+        mode_widget = getattr(self, "tts_mode", None)
+        if mode_widget is not None:
+            self.controller.tts_mode = {"VieNeu-TTS (Local API)": "vieneu", "gTTS (qua Internet)": "gtts", "Endpoint riêng /audio/speech": "custom"}.get(mode_widget.get(), self.controller.tts_mode)
+        url_widget = getattr(self, "tts_url_entry", None)
+        if url_widget is not None:
+            entered_url = url_widget.get().strip()
+            if self.controller.tts_mode == "custom":
+                self.controller.tts_custom_url = entered_url or self.controller.tts_custom_url
+                self.controller.tts_url = self.controller.tts_custom_url
+            elif self.controller.tts_mode == "vieneu":
+                self.controller.vieneu_url = entered_url or "http://localhost:8000"
+                self.controller.tts_url = self.controller.vieneu_url
+        language_widget = getattr(self, "tts_language", None)
+        if language_widget is not None:
+            self.controller.tts_language = language_widget.get().rsplit("·", 1)[-1].strip()
+        if self.controller.tts_mode == "vieneu":
+            self.controller.vieneu_url = self.controller.tts_url
+            model_widget = getattr(self, "vieneu_default_entry", None)
+            self.controller.vieneu_model = (model_widget.get().strip() if model_widget is not None else self.controller.vieneu_model) or "vieneu-tts"
+            self.controller.tts_model = self.controller.vieneu_model
+        if hasattr(self, "vieneu_voice_menus"):
+            self.controller.vieneu_voice_map = {key: pair[0].get() for key, pair in self.vieneu_voice_menus.items()}
+        if hasattr(self, "vieneu_preset_var"):
+            self.controller.vieneu_preset = "" if self.vieneu_preset_var.get() == "Không hậu kỳ" else self.vieneu_preset_var.get()
+        if self.controller.tts_mode == "custom":
+            custom_model_widget = getattr(self, "vieneu_default_entry", None)
+            self.controller.tts_custom_model = (custom_model_widget.get().strip() if custom_model_widget is not None else self.controller.tts_custom_model) or "tts-1"
+            self.controller.tts_model = self.controller.tts_custom_model
+            self.controller.tts_custom_url = self.controller.tts_custom_url or self.tts_url_entry.get().strip()
+            self.controller.tts_url = self.controller.tts_custom_url
         if hasattr(self, "export_voice_button"):
-            self.export_voice_button.configure(state="disabled", text="Đang xuất voice…")
-        self.controller.progress_callback = lambda _stage, _status, progress: self.tts_progress_bar.set(progress) if hasattr(self, "tts_progress_bar") else None
-
-        def _finish_success(result):
-            self._update_step_labels()
-            # Export is deliberately separate from playback: the path is retained
-            # and the user starts audio only by pressing the preview/play button.
-            self.preview_label.configure(text=f"Voice đã tạo · {result.get('duration_seconds', 30)} giây · Sẵn sàng phát")
-            self.config_test_status.configure(text="Bước 2 hoàn tất: voice đã tạo. Bấm Chạy để phát.", text_color="#36a269")
-            if hasattr(self, "export_voice_button"):
-                self.export_voice_button.configure(state="normal" if self.controller.generated_script_text else "disabled", text="Xuất voice · Bước 2")
-            return {"ok": True, "result": result}
-
-        def _finish_error(exc):
-            self._update_step_labels()
-            self.config_test_status.configure(text=str(exc), text_color="#d34b52")
-            if hasattr(self, "preview_label"):
-                self.preview_label.configure(text=str(exc))
-            if hasattr(self, "export_voice_button"):
-                self.export_voice_button.configure(state="normal" if self.controller.generated_script_text else "disabled", text="Xuất voice · Bước 2")
-            return {"ok": False, "error": str(exc)}
-
-        root = getattr(self, "root", None)
-        if root is not None and hasattr(root, "after"):
-            self.controller.progress_callback = lambda _stage, _status, progress: root.after(
-                0, lambda p=progress: self.tts_progress_bar.set(p) if hasattr(self, "tts_progress_bar") else None
-            )
-
-            def _worker():
-                try:
-                    result = self.controller.export_voice()
-                    root.after(0, lambda r=result: _finish_success(r))
-                except Exception as exc:
-                    root.after(0, lambda e=exc: _finish_error(e))
-
-            threading.Thread(target=_worker, daemon=True).start()
-            return {"ok": True, "mode": "async_started"}
-
+            self.export_voice_button.configure(state="disabled", text="Đang tạo preview…")
         try:
-            result = self.controller.export_voice()
-            return _finish_success(result)
+            result = self.controller.preview_voice()
         except Exception as exc:
-            return _finish_error(exc)
+            self.config_test_status.configure(text=str(exc), text_color="#d34b52")
+            self.preview_label.configure(text=str(exc))
+            if hasattr(self, "export_voice_button"):
+                self.export_voice_button.configure(state="normal", text="Tạo preview giọng")
+            self._update_step_labels()
+            return {"ok": False, "error": str(exc)}
+        self._update_step_labels()
+        self.preview_label.configure(text=f"Preview sẵn sàng · khoảng 27–30 giây · {Path(result['audio_path']).name}")
+        self.config_test_status.configure(text="Nghe preview rồi chọn ‘Chốt giọng & render phần còn lại’.", text_color="#36a269")
+        if hasattr(self, "approve_preview_button"):
+            self.approve_preview_button.configure(state="normal")
+        if hasattr(self, "export_voice_button"):
+            self.export_voice_button.configure(state="normal", text="Tạo lại preview giọng")
+        return {"ok": True, "result": result}
+
+    def _approve_voice_preview(self):
+        if not self.controller.preview_audio_path:
+            self.config_test_status.configure(text="Hãy tạo preview giọng trước.", text_color="#d34b52")
+            return {"ok": False}
+        selected_mode = {"VieNeu-TTS (Local API)": "vieneu", "gTTS (qua Internet)": "gtts", "Endpoint riêng /audio/speech": "custom"}.get(self.tts_mode.get(), self.controller.tts_mode)
+        if self.controller.preview_tts_mode and selected_mode != self.controller.preview_tts_mode:
+            self.config_test_status.configure(text="Nguồn TTS đã đổi; hãy tạo preview mới trước khi duyệt.", text_color="#d34b52")
+            self.approve_preview_button.configure(state="normal", text="Tạo preview mới")
+            return {"ok": False, "error": "Nguồn TTS đã đổi sau preview."}
+        self.controller.tts_mode = selected_mode
+        entered_url = self.tts_url_entry.get().strip()
+        if self.controller.tts_mode == "custom":
+            if entered_url:
+                self.controller.tts_custom_url = entered_url
+            self.controller.tts_url = self.controller.tts_custom_url
+        elif self.controller.tts_mode == "vieneu":
+            self.controller.vieneu_url = entered_url or "http://localhost:8000"
+            self.controller.tts_url = self.controller.vieneu_url
+        selected_language = self.tts_language.get().rsplit("·", 1)[-1].strip()
+        selected_preset = "" if self.vieneu_preset_var.get() == "Không hậu kỳ" else self.vieneu_preset_var.get()
+        if self.controller.preview_voice_signature and (selected_language != self.controller.preview_voice_signature.get("language")
+                or selected_preset != self.controller.preview_voice_signature.get("postprocess_preset")):
+            self.config_test_status.configure(text="Ngôn ngữ hoặc preset đã đổi; hãy tạo preview mới trước khi duyệt.", text_color="#d34b52")
+            self.approve_preview_button.configure(state="normal", text="Tạo preview mới")
+            return {"ok": False, "error": "Cấu hình voice đã đổi sau preview."}
+        self.controller.tts_language = selected_language
+        self.controller.vieneu_preset = selected_preset
+        if self.controller.tts_mode == "vieneu":
+            self.controller.vieneu_url = entered_url or "http://localhost:8000"
+            self.controller.tts_url = self.controller.vieneu_url
+            model_widget = getattr(self, "vieneu_default_entry", None)
+            self.controller.vieneu_model = (model_widget.get().strip() if model_widget is not None else self.controller.vieneu_model) or "vieneu-tts"
+            self.controller.tts_model = self.controller.vieneu_model
+        elif self.controller.tts_mode == "custom":
+            custom_model_widget = getattr(self, "vieneu_default_entry", None)
+            self.controller.tts_custom_model = (custom_model_widget.get().strip() if custom_model_widget is not None else self.controller.tts_custom_model) or "tts-1"
+            self.controller.tts_model = self.controller.tts_custom_model
+            self.controller.tts_custom_url = entered_url or self.controller.tts_custom_url
+            self.controller.tts_url = self.controller.tts_custom_url
+        self.controller.vieneu_voice_map = {key: pair[0].get() for key, pair in self.vieneu_voice_menus.items()}
+        self.approve_preview_button.configure(state="disabled", text="Đang render phần còn lại…")
+        try:
+            result = self.controller.approve_voice_preview()
+            self.config_test_status.configure(text="Bước 2 hoàn tất: toàn bộ voice đã render.", text_color="#36a269")
+            self.preview_label.configure(text=f"Voice hoàn chỉnh · {result.get('duration_seconds', '—')} giây · Sẵn sàng phát")
+            self.approve_preview_button.configure(text="Đã chốt giọng")
+            return {"ok": True, "result": result}
+        except Exception as exc:
+            self.config_test_status.configure(text=str(exc), text_color="#d34b52")
+            self.approve_preview_button.configure(state="normal", text="Thử render phần còn lại")
+            self._update_step_labels()
+            return {"ok": False, "error": str(exc)}
 
     def _update_step_labels(self):
         if hasattr(self, "script_step_label"):
