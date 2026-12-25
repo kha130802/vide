@@ -112,11 +112,41 @@ CREATIVE_AGENT_METADATA: dict[str, dict[str, Any]] = {
 }
 
 
-def sanitize_tts_text(text: str) -> str:
-    """Strip asterisk characters that TTS engines read aloud."""
-    if not isinstance(text, str) or "*" not in text:
+def normalize_tts_text(text: str) -> str:
+    """Normalize escaped newlines and technical filenames before speech synthesis."""
+    if not isinstance(text, str):
         return text
-    cleaned = re.sub(r"(?m)^[ \t]*\*+[ \t]+", "", text)
+    normalized = re.sub(r"(?:\\+r)?\\+n", "\n", text, flags=re.IGNORECASE)
+    normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
+    # A broken escape pipeline can leave a lone `n` token at a line boundary.
+    normalized = re.sub(r"(?m)^[ \t]*n[ \t]*(?=\n|$)", "", normalized)
+    normalized = re.sub(r"(?m)^[ \t]*n(?=[ \t]*\[(?:narrator|nam|hanh)\])", "", normalized, flags=re.IGNORECASE)
+    normalized = re.sub(r"(?m)^[ \t]*n[ \t]+(?=\S)", "", normalized)
+    normalized = re.sub(r"(?i)(\[(?:narrator|nam|hanh)\][ \t]*)n[ \t]+(?=\S)", r"\1", normalized)
+    # Remove a stray standalone escape artifact between prose tokens as well as at line starts.
+    normalized = re.sub(r"(?i)(?<![\w-])n[ \t]+(?=\[?(?:narrator|nam|hanh)\]?\b)", "", normalized)
+
+    def readable_filename(match: re.Match[str]) -> str:
+        words = match.group(1).replace("_", " ").replace("-", " ")
+        extension = match.group(2)
+        return words + (f" {extension.upper()}" if extension else "")
+
+    normalized = re.sub(
+        r"(?<!\w)([\w-]+(?:_[\w-]+)+)(?:\.([A-Za-z0-9]{1,8}))?(?!\w)",
+        readable_filename,
+        normalized,
+    )
+    return normalized
+
+
+def sanitize_tts_text(text: str) -> str:
+    """Normalize text and strip asterisk characters that TTS engines read aloud."""
+    if not isinstance(text, str):
+        return text
+    cleaned = normalize_tts_text(text)
+    if "*" not in cleaned:
+        return cleaned
+    cleaned = re.sub(r"(?m)^[ \t]*\*+[ \t]+", "", cleaned)
     cleaned = cleaned.replace("*", "")
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 

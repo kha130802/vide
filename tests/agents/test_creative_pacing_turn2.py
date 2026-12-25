@@ -269,6 +269,9 @@ def test_pipeline_and_audio_prompt_inject_turn2_rules(monkeypatch, tmp_path):
         {"provider": {"vendor": "openai", "base_url": "https://api.example/v1", "auth": {"secret_ref": "env:MOCK"}}, "model": "mock"},
         {
             "_step": "script",
+            "chapter_index": 1,
+            "total_chapters": 1,
+            "ending": "Open Ending",
             "creative_guidance": guidance,
             "active_arc": "Vụ 2: Tầng hầm",
             "resolved_arcs": ["Vụ 1: Mái tôn"],
@@ -289,6 +292,28 @@ def test_pipeline_and_audio_prompt_inject_turn2_rules(monkeypatch, tmp_path):
     assert "active_arc" in prompt and "Vụ 2: Tầng hầm" in prompt
     assert "resolved_arcs" in prompt and "Vụ 1: Mái tôn" in prompt
     assert "episodic_arcs" in prompt
+
+
+def test_good_ending_final_chapter_prompt_forbids_new_twists_and_cliffhangers(monkeypatch, tmp_path):
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "mock-token")
+    prompts = []
+
+    def fake_request(_url, payload, _token, **_kwargs):
+        prompts.append(payload["messages"][1]["content"])
+        return {"choices": [{"message": {"content": _words(1501, "good")}}]}
+
+    monkeypatch.setattr(audio_generation_service, "_request_json", fake_request)
+    audio_generation_service.generate_audio_preview(
+        {"provider": {"vendor": "openai", "base_url": "https://api.example/v1",
+                       "auth": {"secret_ref": "env:MOCK"}}, "model": "mock"},
+        {"_step": "script", "ending": "Good Ending", "chapter_index": 8,
+         "total_chapters": 8, "outline_pacing": {"cliffhanger": "end on a new mystery"}},
+        tts_config={"mode": "gtts"}, output_dir=tmp_path)
+    prompt = prompts[0]
+    assert "KẾT THÚC GOOD ENDING — ĐÂY LÀ CHƯƠNG CUỐI" in prompt
+    assert "giải quyết dứt điểm xung đột chính" in prompt
+    assert "Tuyệt đối không thêm twist" in prompt
+    assert "quy tắc Good Ending ở chương cuối này ưu tiên cao hơn" in prompt
 
 
 def test_asterisk_characters_are_forbidden_flagged_and_stripped(monkeypatch, tmp_path):

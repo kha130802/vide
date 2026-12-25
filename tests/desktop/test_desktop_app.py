@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+import shutil
+import subprocess
 import sys
+import wave
 from pathlib import Path
 
 import pytest
@@ -386,6 +390,43 @@ def test_gateway_settings_survive_restart_and_update_without_reentering_secret(t
     assert provider["auth"]["secret_ref"] == "env:STABLE_GATEWAY_KEY"
 
 
+def test_llm_effort_settings_persist_per_profile_model_and_keep_high(tmp_path):
+    from src.backend.api_config_service import get_llm_settings, save_llm_settings
+    path = tmp_path / "api.json"
+    assert save_llm_settings("gateway_demo", {"effort": "high", "read_timeout": None,
+        "connect_timeout": 20, "stream": True}, model_id="reasoner", config_path=path)
+    assert get_llm_settings("gateway_demo", "reasoner", config_path=path)["effort"] == "high"
+    assert get_llm_settings("gateway_demo", "other", config_path=path) == {}
+
+
+def test_llm_effort_payload_mapping_and_400_does_not_mutate_choice(monkeypatch, tmp_path):
+    from src.backend import audio_generation_service as service
+    from src.backend.api_config_service import get_llm_settings, save_llm_settings
+
+    openai = {"model": "reasoner", "messages": [], "max_tokens": 100}
+    for effort in ("", None, "Mặc định", "invalid"):
+        assert "reasoning_effort" not in service._apply_effort(dict(openai), "openai", "openai_chat_completions", effort)
+    for effort in ("minimal", "low", "medium", "high"):
+        assert service._apply_effort(dict(openai), "openai", "openai_chat_completions", effort)["reasoning_effort"] == effort
+    assert service._apply_effort({"generationConfig": {}}, "google", "openai_chat_completions", "high")["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 8192
+    assert service._apply_effort({"max_tokens": 2000}, "anthropic", "anthropic_messages", "medium")["output_config"] == {"effort": "medium"}
+
+    assert save_llm_settings("gateway_demo", {"effort": "high", "read_timeout": None},
+                             model_id="reasoner", config_path=tmp_path / "api2.json")
+    error = service.LLMHTTPError(400, "unsupported reasoning_effort")
+    diagnostic = service._effort_unsupported_error(error, effort="high", model="reasoner")
+    assert isinstance(diagnostic, service._SafeAPIError)
+    assert "Mặc định" in str(diagnostic) and "reasoner" in str(diagnostic)
+    assert get_llm_settings("gateway_demo", "reasoner", config_path=tmp_path / "api2.json")["effort"] == "high"
+
+
+def test_llm_timeout_default_high_and_explicit_override():
+    from src.backend.audio_generation_service import effective_llm_timeouts
+    assert effective_llm_timeouts({}, effort="") == (20, 300)
+    assert effective_llm_timeouts({}, effort="high") == (20, 600)
+    assert effective_llm_timeouts({"connect_timeout": 30, "read_timeout": 420}, effort="high") == (30, 420)
+
+
 def test_anthropic_messages_gateway_uses_raw_messages_http_contract(monkeypatch, tmp_path):
     import urllib.request
     from src.backend import audio_generation_service
@@ -602,7 +643,7 @@ def test_gemini_api_key_uses_google_header_only_and_strips_whitespace(monkeypatc
     assert seen["url"].endswith(":generateContent")
     assert seen["headers"]["x-goog-api-key"] == "unit-test-google-key"
     assert "authorization" not in seen["headers"]
-    assert seen["timeout"] == 20
+    assert seen["timeout"] == 300
 
 
 def test_messages_http_diagnostic_logs_safe_status_headers_and_redacted_body(monkeypatch, caplog):
@@ -1009,8 +1050,268 @@ def test_account_profiles_persist_between_controller_sessions(tmp_path, monkeypa
     assert DesktopAppController(account_config_path=tmp_path / "accounts.json").account_name == "Studio Final"
 
 
+def test_script_chapters_persist_and_render_without_deleting_prior_audio(tmp_path):
+    controller = DesktopAppController(draft_path=tmp_path / "script.json",
+                                     audio_preferences_path=tmp_path / "audio.json")
+    controller.chapters = [
+        {"chapter_index": 1, "script_text": "Chương một.", "generation_request": {"marker": 1},
+         "tts_config": {"mode": "gtts"}, "audio_path": ""},
+        {"chapter_index": 2, "script_text": "Chương hai.", "generation_request": {"marker": 2},
+         "tts_config": {"mode": "gtts"}, "audio_path": ""},
+    ]
+    controller.selected_chapter_index = 0
+    controller.generated_script_text = "Chương một."
+    controller.last_generation_request = {"marker": 1}
+    controller.last_tts_config = {"mode": "gtts"}
+    controller._persist_script_draft()
+
+    assert controller.select_chapter(2)["script_text"] == "Chương hai."
+    controller.save_selected_chapter_text("Chương hai đã sửa.")
+    persisted = json.loads((tmp_path / "script.json").read_text(encoding="utf-8"))
+    assert [chapter["script_text"] for chapter in persisted["chapters"]] == [
+        "Chương một.", "Chương hai đã sửa."]
+
+    controller.api_config_path = tmp_path / "api.json"
+    controller.api_config_path.write_text(json.dumps({"providers": [{
+        "provider_id": "official_anthropic", "base_url": "https://api.example/v1",
+        "vendor": "anthropic", "auth": {"secret_ref": "env:UNIT_TEST_KEY"}, "models": []}]}), encoding="utf-8")
+    controller.official_configured = True
+    controller._generation_config = lambda: ({"provider": {"vendor": "anthropic"}, "model": "test"}, None)
+    old_audio = tmp_path / "chapter-1-old.mp3"
+    old_audio.write_bytes(b"old chapter audio")
+    controller.chapters[0]["audio_path"] = str(old_audio)
+    rendered = []
+
+    def fake_render(_config, request, *, tts_config, output_dir=None, **_kwargs):
+        target = tmp_path / f"chapter-{request['chapter_index']}-new.mp3"
+        target.write_bytes(f"chapter {request['chapter_index']}".encode())
+        rendered.append(request["chapter_index"])
+        return {"ok": True, "audio_path": str(target)}
+
+    controller.generation_service = fake_render
+    result = controller.render_chapters([2, 1], combine=False)
+    assert rendered == [1, 2]
+    assert [chapter["chapter_index"] for chapter in result["chapters"]] == [1, 2]
+    assert old_audio.read_bytes() == b"old chapter audio"
+    reopened = DesktopAppController(draft_path=tmp_path / "script.json")
+    assert [chapter["script_text"] for chapter in reopened.chapters] == [
+        "Chương một.", "Chương hai đã sửa."]
+    assert all(Path(chapter["audio_path"]).is_file() for chapter in reopened.chapters)
+
+
+def test_chapter_selector_uses_configured_count_and_reports_voice_status(tmp_path):
+    controller = DesktopAppController(draft_path=tmp_path / "chapters.json",
+                                     audio_preferences_path=tmp_path / "audio.json")
+    valid_audio = tmp_path / "chapter-1.mp3"
+    valid_audio.write_bytes(b"valid audio")
+    controller.chapters = [
+        {"chapter_index": 1, "script_text": "Created", "audio_path": str(valid_audio)},
+        {"chapter_index": 2, "script_text": "Draft only", "audio_path": ""},
+        {"chapter_index": 11, "script_text": "Old stale chapter", "audio_path": ""},
+    ]
+    items = controller.chapter_selector_items(3)
+    assert [(item["chapter_index"], item["status"]) for item in items] == [
+        (1, "Đã có voice"), (2, "Đã tạo"), (3, "Chưa tạo")]
+    assert len(controller.chapter_selector_items(20)) == 20
+
+
+def test_story_pipeline_dropdown_shows_only_configured_slots_and_statuses(tmp_path):
+    from src.frontend.app import VideDesktopApp
+
+    class FakeEntry:
+        def get(self): return "3"
+
+    class FakeMenu:
+        def configure(self, **kwargs): self.values = kwargs["values"]
+
+    class FakeVariable:
+        def set(self, value): self.value = value
+
+    app = VideDesktopApp.__new__(VideDesktopApp)
+    app.controller = DesktopAppController(draft_path=tmp_path / "chapters.json",
+                                         audio_preferences_path=tmp_path / "audio.json")
+    audio = tmp_path / "one.mp3"
+    audio.write_bytes(b"audio")
+    app.controller.chapters = [
+        {"chapter_index": 1, "script_text": "created", "audio_path": str(audio)},
+        {"chapter_index": 11, "script_text": "stale", "audio_path": ""},
+    ]
+    app.chapter = FakeEntry()
+    app.chapter_selector = FakeMenu()
+    app.chapter_selector_var = FakeVariable()
+    app._refresh_chapter_selector()
+    assert app.chapter_selector.values == [
+        "Chương 1 · Đã có voice", "Chương 2 · Chưa tạo", "Chương 3 · Chưa tạo"]
+
+
+def test_new_project_isolated_from_prior_project_chapter_statuses(tmp_path, monkeypatch):
+    from src.frontend import app as frontend_module
+
+    data_root = tmp_path / "data"
+    monkeypatch.setattr(frontend_module, "get_writable_data_dir", lambda: data_root)
+    old_project = data_root / "projects" / "old-project"
+    old_project.mkdir(parents=True)
+    old_audio = old_project / "chapter-1.mp3"
+    old_audio.write_bytes(b"old voice")
+    old_draft = old_project / "chapters.json"
+    old_draft.write_text(json.dumps({
+        "project_id": "old-project",
+        "chapters": [{"chapter_index": i, "script_text": f"old {i}",
+                      "audio_path": str(old_audio) if i == 1 else ""}
+                     for i in range(1, 12)],
+    }), encoding="utf-8")
+    original_draft = old_draft.read_bytes()
+    original_audio = old_audio.read_bytes()
+
+    controller = DesktopAppController()
+    assert controller.project_id != "old-project"
+    assert controller.chapters == []
+    items = controller.chapter_selector_items(20)
+    assert len(items) == 20
+    assert {item["status"] for item in items} == {"Chưa tạo"}
+
+    controller.create_new_project("twenty-chapter-project")
+    assert [item["status"] for item in controller.chapter_selector_items(20)] == ["Chưa tạo"] * 20
+    reopened = DesktopAppController()
+    assert reopened.project_id == "twenty-chapter-project"
+    assert [item["status"] for item in reopened.chapter_selector_items(20)] == ["Chưa tạo"] * 20
+    assert old_draft.read_bytes() == original_draft
+    assert old_audio.read_bytes() == original_audio
+
+
+def test_legacy_drafts_split_chapter_headings_and_render_selected_items(tmp_path):
+    source = tmp_path / "old"
+    output = tmp_path / "audio"
+    source.mkdir()
+    text_path = source / "collection.md"
+    text_path.write_text(
+        "Tựa truyện\n\nChương 1: Mở đầu\nNội dung một.\n\n"
+        "## Chương 2\nNội dung hai.", encoding="utf-8")
+    controller = DesktopAppController(draft_path=tmp_path / "active" / "chapters.json",
+                                      audio_preferences_path=tmp_path / "audio.json")
+    controller._generation_config = lambda: ({"provider": {}, "model": "unit"}, None)
+    scanned = controller.scan_legacy_drafts(source)
+    assert len(scanned) == 1
+    split = controller.legacy_draft_render_items(split_by_chapter=True)
+    assert len(split) == 2
+    assert [item["chapter_index"] for item in split] == [1, 2]
+    assert "Nội dung một" in split[0]["text"] and "Nội dung hai" in split[1]["text"]
+    requests = []
+
+    def render(_config, request, *, tts_config=None, output_dir=None):
+        requests.append(request)
+        path = Path(output_dir) / f"legacy-{request['chapter_index']}.mp3"
+        path.write_bytes(b"audio")
+        return {"ok": True, "audio_path": str(path)}
+
+    result = controller.render_legacy_drafts([split[1]["id"]], service=render, output_dir=output,
+                                             split_by_chapter=True)
+    assert len(result) == 1
+    assert requests[0]["chapter_index"] == 1
+    assert "Nội dung hai" in requests[0]["script_text"]
+
+
+def test_legacy_drafts_are_scanned_and_voice_export_does_not_mutate_sources(tmp_path):
+    source = tmp_path / "old"
+    output = tmp_path / "voice-output"
+    source.mkdir()
+    (source / "story.txt").write_text("[narrator] Nội dung bản thảo cũ.", encoding="utf-8")
+    (source / "project.json").write_text(json.dumps({"script_text": "[nam] JSON draft."}), encoding="utf-8")
+    (source / "broken.json").write_text("{broken", encoding="utf-8")
+    original = {path.name: path.read_bytes() for path in source.iterdir()}
+    controller = DesktopAppController(draft_path=tmp_path / "active" / "chapters.json",
+                                     audio_preferences_path=tmp_path / "audio.json")
+    controller._generation_config = lambda: ({"provider": {}, "model": "unit"}, None)
+    scanned = controller.scan_legacy_drafts(source)
+    assert [item["name"] for item in scanned] == ["project.json", "story.txt"]
+    controller.tts_mode = "gtts"
+    def render(_config, request, *, tts_config=None, output_dir=None):
+        audio = Path(output_dir) / f"legacy-{request['chapter_index']}.mp3"
+        audio.write_bytes(b"audio-output")
+        return {"ok": True, "audio_path": str(audio)}
+    rendered = controller.render_legacy_drafts([item["path"] for item in scanned], service=render, output_dir=output)
+    assert len(rendered) == 2
+    assert all(Path(item["audio_path"]).parent == output.resolve() for item in rendered)
+    assert {path.name: path.read_bytes() for path in source.iterdir()} == original
+    assert not controller.chapters
+    assert not (tmp_path / "active" / "chapters.json").exists()
+
+
+def test_sequential_chapter_render_resume_and_stop_after_current(tmp_path):
+    controller = DesktopAppController(draft_path=tmp_path / "chapters.json",
+                                     audio_preferences_path=tmp_path / "audio.json")
+    controller._generation_config = lambda: ({"provider": {}, "model": "unit"}, None)
+    existing = tmp_path / "already.mp3"
+    existing.write_bytes(b"voice")
+    controller.chapters = [{"chapter_index": number, "script_text": f"chapter {number}",
+                            "generation_request": {"voice": "Nữ"}, "tts_config": {"mode": "gtts"},
+                            "audio_path": str(existing) if number == 1 else ""}
+                           for number in range(1, 5)]
+    controller.selected_chapter_index = 0
+    controller.selected_chapter_number = 1
+    controller.generated_script_text = controller.chapters[0]["script_text"]
+    controller.last_generation_request = controller.chapters[0]["generation_request"]
+    controller.last_tts_config = controller.chapters[0]["tts_config"]
+    active = 0
+    maximum_active = 0
+    rendered = []
+    def render(_config, request, *, tts_config=None, output_dir=None):
+        nonlocal active, maximum_active
+        active += 1
+        maximum_active = max(maximum_active, active)
+        target = tmp_path / f"voice-{request['chapter_index']}.mp3"
+        target.write_bytes(b"chapter audio")
+        rendered.append(request["chapter_index"])
+        if request["chapter_index"] == 2:
+            controller.request_stop_after_current_chapter()
+        active -= 1
+        return {"ok": True, "audio_path": str(target)}
+    result = controller.render_chapters([1, 2, 3, 4], service=render, skip_rendered=True)
+    assert rendered == [2]
+    assert result["skipped"] == [1]
+    assert result["stopped"] is True
+    assert maximum_active == 1
+    assert all(Path(controller.chapters[number - 1]["audio_path"]).is_file() for number in rendered)
+    assert not controller.chapters[2]["audio_path"]
+
+
+def test_chapter_batch_stops_before_any_request_when_cancelled(tmp_path):
+    controller = DesktopAppController(draft_path=tmp_path / "chapters.json",
+                                     audio_preferences_path=tmp_path / "audio.json")
+    controller.chapters = [{"chapter_index": 1, "script_text": "one", "audio_path": ""}]
+    controller.selected_chapter_index = 0
+    controller.selected_chapter_number = 1
+    controller.generated_script_text = "one"
+    controller.last_generation_request = {"voice": "Nữ"}
+    controller._generation_config = lambda: ({"provider": {}, "model": "unit"}, None)
+    controller.request_stop_after_current_chapter()
+    called = []
+    result = controller.render_chapters([1], service=lambda *_args, **_kwargs: called.append(True), skip_rendered=False)
+    assert result["stopped"] is True
+    assert called == []
+
+
+def test_audio_mode_switch_persists_without_changing_draft_text(tmp_path):
+    prefs = tmp_path / "audio.json"
+    controller = DesktopAppController(audio_preferences_path=prefs, draft_path=tmp_path / "chapters.json")
+    controller.generated_script_text = "[nam] Preserve this draft."
+    controller.last_generation_request = {"marker": "draft"}
+    controller._persist_script_draft()
+    before = (tmp_path / "chapters.json").read_bytes()
+
+    controller.save_audio_preferences(audio_role_mode="single")
+    assert (tmp_path / "chapters.json").read_bytes() == before
+    reopened = DesktopAppController(audio_preferences_path=prefs, draft_path=tmp_path / "chapters.json")
+    assert reopened.audio_role_mode == "single"
+    assert reopened.generated_script_text == "[nam] Preserve this draft."
+    reopened.save_audio_preferences(audio_role_mode="multi")
+    assert reopened.generated_script_text == "[nam] Preserve this draft."
+    assert DesktopAppController(audio_preferences_path=prefs, draft_path=tmp_path / "chapters.json").audio_role_mode == "multi"
+
+
 def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
-    controller = DesktopAppController(audio_preferences_path=tmp_path / "audio_preferences.json")
+    controller = DesktopAppController(draft_path=tmp_path / "script-draft.json",
+                                     audio_preferences_path=tmp_path / "audio_preferences.json")
     controller.select_primary_genre("Trinh thám")
     controller.add_genre("Phiêu lưu")
     controller.select_genre("Kinh dị")
@@ -1033,6 +1334,7 @@ def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):
     assert calls["request"]["character"] == "Nữ"
     assert calls["request"]["ending"] == "Open Ending"
     assert calls["request"]["chapter_count"] == 1  # Chạy thử luôn giới hạn một chương mẫu.
+    assert calls["request"]["total_chapters"] == 2
     assert calls["request"]["voice"] == "Nam"
     assert calls["tts_config"]["provider"]["vendor"] == "openai"  # an available default TTS source is selected
     assert calls["tts_config"]["mode"] == "vieneu"  # VieNeu-TTS is now the default provider.
@@ -1125,6 +1427,87 @@ def test_removed_tts_engines_are_not_referenced_in_live_source():
     assert "edge-tts" not in requirements
 
 
+def test_preview_uses_latest_unsaved_voice_map_and_unique_audio_on_second_render(tmp_path):
+    controller = DesktopAppController(draft_path=tmp_path / "draft.json")
+    controller.generated_script_text = " ".join(f"[nam] Câu thử thứ {index} kết thúc." for index in range(1, 45))
+    controller.last_generation_request = {"voice": "Nam"}
+    controller.last_tts_config = {"mode": "vieneu", "voice_map": {"nam": "voice_A"}}
+    controller.tts_mode = "vieneu"
+    controller.tts_url = "http://localhost:8000"
+    controller.vieneu_voice_map = {"nam": "voice_A"}
+    controller.vieneu_preset = ""
+    controller._generation_config = lambda: ({"provider": {"vendor": "anthropic"}, "model": "test"}, None)
+
+    calls = []
+
+    def service(_config, _request, *, tts_config, stage_callback=None, output_dir=None):
+        target = tmp_path / f"audio_preview_{len(calls) + 1}.mp3"
+        target.write_bytes(f"audio-{tts_config['voice_map']['nam']}".encode())
+        calls.append((dict(tts_config["voice_map"]), target))
+        return {"ok": True, "audio_path": str(target), "remainder_text": "remainder"}
+
+    first = controller.preview_voice(service=service, output_dir=tmp_path)
+    controller.vieneu_voice_map = {"nam": "voice_B"}  # UI selection changed, not saved.
+    second = controller.preview_voice(service=service, output_dir=tmp_path)
+
+    assert calls[0][0] == {"nam": "voice_A"}
+    assert calls[1][0] == {"nam": "voice_B"}
+    assert first["audio_path"] != second["audio_path"]
+    assert Path(second["audio_path"]).read_bytes() == b"audio-voice_B"
+    assert not Path(first["audio_path"]).exists()
+
+
+def test_preview_cleanup_removes_only_expired_files(tmp_path):
+    import os
+    import time
+    from src.backend.audio_generation_service import _cleanup_stale_previews
+
+    current = tmp_path / "audio_preview_current.mp3"
+    expired = tmp_path / "audio_preview_expired.mp3"
+    recent = tmp_path / "audio_preview_recent.mp3"
+    for path in (current, expired, recent):
+        path.write_bytes(b"audio")
+    old_timestamp = time.time() - 90000
+    os.utime(expired, (old_timestamp, old_timestamp))
+
+    _cleanup_stale_previews(tmp_path, current)
+
+    assert current.exists()
+    assert not expired.exists()
+    assert recent.exists()
+
+
+def test_preview_pipeline_sends_changed_voice_map_to_vieneu_and_writes_new_file(monkeypatch, tmp_path):
+    from src.backend import audio_generation_service, vieneu_tts_provider
+
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "test-token")
+    monkeypatch.setattr(audio_generation_service, "_measure_audio_duration", lambda _path: 28.0)
+    sent_voice_ids = []
+
+    def synthesize(text, output_path, *, voice_map, **_kwargs):
+        selected = voice_map["nam"]
+        sent_voice_ids.append(selected)
+        output_path.write_bytes(f"payload:{selected}".encode())
+        return {"audio_path": str(output_path), "voice_map_sent": {"nam": selected}}
+
+    monkeypatch.setattr(vieneu_tts_provider, "synthesize", synthesize)
+    config = {"provider": {"vendor": "anthropic", "base_url": "https://api.example/v1",
+                           "auth": {"secret_ref": "env:UNIT_TEST_KEY"}}, "model": "test"}
+    script = " ".join(f"[nam] Câu số {index} kết thúc." for index in range(1, 45))
+    results = []
+    for voice_id in ("voice_A", "voice_B"):
+        results.append(audio_generation_service.generate_audio_preview(
+            config, {"_step": "voice_preview", "script_text": script},
+            tts_config={"mode": "vieneu", "base_url": "http://localhost:8000",
+                        "voice_map": {"nam": voice_id}}, output_dir=tmp_path))
+
+    assert sent_voice_ids == ["voice_A", "voice_B"]
+    assert [item["voice_map_sent"] for item in results] == [{"nam": "voice_A"}, {"nam": "voice_B"}]
+    assert results[0]["audio_path"] != results[1]["audio_path"]
+    assert Path(results[0]["audio_path"]).read_bytes() == b"payload:voice_A"
+    assert Path(results[1]["audio_path"]).read_bytes() == b"payload:voice_B"
+
+
 def test_preview_voice_uses_sentence_boundary_and_waits_for_explicit_approval(tmp_path):
     controller = DesktopAppController(draft_path=tmp_path / "draft.json")
     controller.generated_script_text = " ".join(f"Câu thứ {index} kết thúc." for index in range(1, 45))
@@ -1193,6 +1576,43 @@ def test_tts_postprocess_is_shared_by_all_three_provider_modes(monkeypatch, tmp_
             tts_config={**tts, "postprocess_preset": "warm_story"}, output_dir=tmp_path)
         assert result["ok"]
     assert [preset for _path, preset in calls] == ["warm_story"] * 3
+
+
+def test_ffmpeg_audio_presets_run_and_change_audio_output(tmp_path):
+    import hashlib
+    import math
+    import wave
+    from src.backend.audio_generation_service import _apply_audio_postprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg is not installed")
+    source = tmp_path / "source.mp3"
+    wav = tmp_path / "source.wav"
+    sample_rate = 24000
+    with wave.open(str(wav), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        frames = bytearray()
+        for index in range(sample_rate * 2):
+            sample = int(7000 * math.sin(2 * math.pi * 440 * index / sample_rate))
+            frames.extend(sample.to_bytes(2, "little", signed=True))
+        handle.writeframes(frames)
+    encoded = subprocess.run([ffmpeg, "-y", "-i", str(wav), "-c:a", "libmp3lame", str(source)],
+                             capture_output=True, text=True, check=False)
+    assert encoded.returncode == 0, encoded.stderr[-1000:]
+    original = source.read_bytes()
+    outputs = {}
+    for preset in ("warm_story", "dark_thriller"):
+        candidate = tmp_path / f"{preset}.mp3"
+        candidate.write_bytes(original)
+        _apply_audio_postprocess(candidate, preset)
+        outputs[preset] = candidate.read_bytes()
+        assert outputs[preset] != original
+        assert hashlib.md5(outputs[preset]).digest() != hashlib.md5(original).digest()
+        assert len(outputs[preset]) > 0
+    assert outputs["warm_story"] != outputs["dark_thriller"]
 
 
 def test_script_draft_is_preserved_after_voice_export_failure(tmp_path):
@@ -1405,7 +1825,8 @@ def test_creative_support_agents_are_optional_stateless_and_useful():
 
 
 def test_generation_injects_optional_agent_guidance_and_tts_progress(tmp_path):
-    controller = DesktopAppController(api_config_path=tmp_path / "api.json")
+    controller = DesktopAppController(api_config_path=tmp_path / "api.json",
+                                      draft_path=tmp_path / "script-draft.json")
     controller.add_genre("Phiêu lưu")
     controller.creative_brief = "Bình minh trên đảo, nhân vật tìm thấy bản đồ và cảm thấy sợ hãi."
     controller.api_config_path.write_text(json.dumps({"providers": [{
@@ -1532,7 +1953,7 @@ def test_script_then_voice_handler_updates_ui_and_reports_missing_output(monkeyp
     app.controller.model_type = "official"
     app.controller.official_configured = True
     app.config_test_status = Widget(); app.preview_label = Widget(); app.script_step_label = Widget(); app.tts_step_label = Widget()
-    app.export_voice_button = Widget(); app.tts_progress_bar = Widget()
+    app.render_selected_button = Widget(); app.tts_progress_bar = Widget()
     play_calls = []
     app._play_audio_file = lambda path: play_calls.append(path) or True
     missing = tmp_path / "missing.mp3"
@@ -1876,7 +2297,10 @@ def test_audio_setup_api_and_voice_preferences_persist_safely(tmp_path, monkeypa
     api_and_voice = source[source.index("def _render_aux_api_setup(self, parent):"):source.index("def _render_official_fields(self, parent):")]
     for label in ("Viết kịch bản (LLM)", "Voice / TTS", "Setup API", "Lưu API hình ảnh", "Lưu API MXH", "Phân vai VieNeu-TTS"):
         assert label in settings + api_and_voice
-    assert 'text="Xuất voice · Bước 2"' in settings
+    assert 'text="Xuất voice · Bước 2"' not in settings
+    assert '"Render chương đang chọn"' in settings
+    assert '"Render tất cả chương"' in settings
+    assert '"Chọn nhiều (0)"' in settings
     assert "self.tts_progress_bar.pack(fill=\"x\", side=\"bottom\"" in settings
     saved_text = api_path.read_text(encoding="utf-8")
     assert "env:WRITER_TEST" in saved_text and "env:IMAGE_TEST" in saved_text
@@ -1948,10 +2372,13 @@ def test_tts_progress_bar_and_agent_controls_are_rendered_in_settings():
     assert "self.outline_agent_enabled = True" in source
     assert "self.consistency_agent_enabled = False" in source
     assert "outline_agent_enabled" in agent_area and "consistency_agent_enabled" in agent_area
-    assert 'text="Xuất voice · Bước 2"' in settings
+    assert 'text="Xuất voice · Bước 2"' not in settings
+    assert '"Render chương đang chọn"' in settings
+    assert '"Render tất cả chương"' in settings
+    assert '"Chọn nhiều (0)"' in settings
     assert "state=\"disabled\"" in settings
     assert 'text="Chạy thử · Bước 1"' in settings
-    assert 'self.export_voice_button.configure(state="normal", text="Tạo preview giọng")' in source
+    assert 'self.render_selected_button.configure(state="normal")' in source
     footer = source[source.index("def _footer(self, back, forward):"):source.index("def _continue(self):")]
     assert 'text="Tiếp tục →"' in footer
 

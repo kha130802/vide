@@ -71,50 +71,94 @@ def list_voices(base_url: str = DEFAULT_BASE_URL, *, path: Path | None = None, t
 
 
 def split_preview_text(text: str, *, target_words: int = 85) -> tuple[str, str]:
-    """Split speech at the nearest sentence/paragraph boundary near 28 seconds."""
-    clean = str(text or "").strip()
+    """Split at sentence boundaries near 28 seconds without losing active speaker tags."""
+    from src.backend.creative_support_service import sanitize_tts_text
+    clean = sanitize_tts_text(str(text or "")).strip()
     if not clean:
         return "", ""
     raw_pieces = [part.strip() for part in re.split(r"(?<=[.!?。！？])\s+|\n{2,}", clean) if part.strip()]
-    pieces: list[str] = []
+    sentences: list[tuple[str | None, str]] = []
     current_speaker: str | None = None
-    had_speaker_tags = any(re.match(r"^\[([\w.-]+)\]\s*", part) for part in raw_pieces)
+    has_speaker_tags = False
     for part in raw_pieces:
-        match = re.match(r"^\[([\w.-]+)\]\s*(.*)$", part, flags=re.S)
-        if match:
-            speaker = match.group(1)
-            content = match.group(2).strip()
-            pieces.append(f"[{speaker}] {content}" if content else f"[{speaker}]")
-            current_speaker = speaker
-        elif current_speaker is not None and pieces:
-            pieces[-1] = pieces[-1] + " " + part
-        else:
-            pieces.append(part)
-    if len(pieces) < 2:
+        tagged = re.finditer(r"\[([\w.-]+)\]\s*", part)
+        matches = list(tagged)
+        if matches:
+            # A sentence may contain multiple explicit speaker markers on one
+            # physical line; split them before carrying active roles forward.
+            if part[:matches[0].start()].strip():
+                sentences.append((current_speaker, part[:matches[0].start()].strip()))
+            for marker_index, marker in enumerate(matches):
+                next_start = matches[marker_index + 1].start() if marker_index + 1 < len(matches) else len(part)
+                segment = part[marker.end():next_start].strip()
+                current_speaker = marker.group(1)
+                has_speaker_tags = True
+                if segment:
+                    sentences.append((current_speaker, segment))
+            continue
+        if part:
+            sentences.append((current_speaker, part))
+    if len(sentences) < 2:
+        if has_speaker_tags and sentences:
+            speaker, content = sentences[0]
+            return (f"[{speaker}] {content}" if speaker else content), ""
         return clean, ""
+
     best_index, best_distance, words = 1, None, 0
-    for index, piece in enumerate(pieces[:-1], start=1):
-        words += len(piece.split())
+    for index, (_speaker, sentence) in enumerate(sentences[:-1], start=1):
+        words += len(sentence.split())
         distance = abs(words - target_words)
         if best_distance is None or distance < best_distance:
             best_index, best_distance = index, distance
-    return "\n".join(pieces[:best_index]), "\n".join(pieces[best_index:])
+
+    def render(parts: list[tuple[str | None, str]]) -> str:
+        rendered: list[str] = []
+        previous_speaker: str | None = None
+        for index, (speaker, sentence) in enumerate(parts):
+            # Each returned side is synthesized independently, so explicitly
+            # repeat the active role at its start and whenever it changes.
+            if has_speaker_tags and (index == 0 or speaker != previous_speaker):
+                rendered.append(f"[{speaker or 'narrator'}] {sentence}")
+            else:
+                rendered.append(sentence)
+            previous_speaker = speaker
+        return "\n".join(rendered)
+
+    return render(sentences[:best_index]), render(sentences[best_index:])
 
 
-def parse_segments(text: str) -> list[tuple[str, str]]:
-    segments = []
+def parse_segments(text: str, *, role_mode: str = "multi") -> list[tuple[str, str]]:
+    """Split tagged scripts by role, or collapse them to one narrator voice."""
+    from src.backend.creative_support_service import sanitize_tts_text
+
+    clean_text = sanitize_tts_text(str(text or ""))
+    marker = re.compile(r"\[([\w.-]+)\]\s*", re.IGNORECASE)
+    if str(role_mode or "multi").casefold() in {"single", "single_voice", "không phân vai"}:
+        stripped = marker.sub("", clean_text).strip()
+        return [("narrator", stripped)] if stripped else []
+    role_aliases = {"narrator": "narrator", "nam": "nam", "hanh": "hanh"}
     speaker = "narrator"
-    buf = []
-    for line in text.splitlines():
-        match = re.match(r"^\s*\[([\w.-]+)\]\s*(.*)$", line)
-        if match:
-            if "\n".join(buf).strip(): segments.append((speaker, "\n".join(buf).strip()))
-            speaker, buf = match.group(1), [match.group(2)] if match.group(2) else []
+    segments: list[tuple[str, str]] = []
+    for line in clean_text.splitlines():
+        cursor = 0
+        for match in marker.finditer(line):
+            prefix = line[cursor:match.start()].strip()
+            if prefix:
+                segments.append((speaker, prefix))
+            role = match.group(1).casefold()
+            speaker = role_aliases.get(role, role)
+            cursor = match.end()
+        trailing = line[cursor:].strip()
+        if trailing:
+            segments.append((speaker, trailing))
+    merged: list[tuple[str, str]] = []
+    for role, value in segments:
+        if merged and merged[-1][0] == role:
+            merged[-1] = (role, merged[-1][1] + "\n" + value)
         else:
-            buf.append(line)
-    if "\n".join(buf).strip(): segments.append((speaker, "\n".join(buf).strip()))
+            merged.append((role, value))
     result = []
-    for who, value in segments:
+    for who, value in merged:
         while len(value) > 1200:
             cut = max((value.rfind(mark, 0, 1200) for mark in ".!?。！？\n"), default=-1)
             cut = cut + 1 if cut > 0 else 1200
@@ -122,6 +166,28 @@ def parse_segments(text: str) -> list[tuple[str, str]]:
             value = value[cut:].strip()
         if value: result.append((who, value))
     return result
+
+
+def role_segment_counts(text: str) -> dict[str, int]:
+    """Return per-role tag counts using the same case-insensitive parser semantics."""
+    counts = {"narrator": 0, "nam": 0, "hanh": 0}
+    try:
+        text = re.sub(r"(?:\\+r)?\\+n", "\n", str(text or ""), flags=re.IGNORECASE)
+    except re.error:
+        text = str(text or "")
+    marker = re.compile(r"\[([\w.-]+)\]\s*", re.IGNORECASE)
+    active = "narrator"
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        matches = list(marker.finditer(line))
+        if not matches:
+            counts[active if active in counts else "narrator"] += 1
+            continue
+        for match in matches:
+            active = match.group(1).casefold()
+            counts[active if active in counts else "narrator"] += 1
+    return counts
 
 
 def check_health(base_url: str = DEFAULT_BASE_URL, timeout: float = 3) -> tuple[bool, str]:
@@ -135,7 +201,7 @@ def check_health(base_url: str = DEFAULT_BASE_URL, timeout: float = 3) -> tuple[
 def synthesize(text: str, output_path: str | Path, *, base_url: str = DEFAULT_BASE_URL, model: str = DEFAULT_MODEL,
                default_voice: str = "", response_format: str = "mp3", timeout: float = DEFAULT_TIMEOUT,
                voice_map: dict | None = None, voices: list[dict] | None = None, pause: float = .3,
-               postprocess_preset: str = "") -> dict:
+               postprocess_preset: str = "", role_mode: str = "multi") -> dict:
     output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     voice_map = voice_map or {}
@@ -144,7 +210,8 @@ def synthesize(text: str, output_path: str | Path, *, base_url: str = DEFAULT_BA
     files = []
     merged_path = None
     processed = None
-    segments = parse_segments(text)
+    voice_map_sent: dict[str, str] = {}
+    segments = parse_segments(text, role_mode=role_mode)
     # VieNeu's OpenAI-compatible endpoint currently accepts WAV/PCM, while the
     # desktop app's default deliverable is MP3. Request WAV chunks and let ffmpeg
     # encode the final output to the requested format.
@@ -166,6 +233,8 @@ def synthesize(text: str, output_path: str | Path, *, base_url: str = DEFAULT_BA
                 else:
                     _logger.warning("Không tìm thấy ref_audio '%s' cho voice '%s'; dùng preset voice '%s'.", ref_audio, speaker, selected)
             payload = {"model": model, "voice": selected, "input": chunk, "response_format": api_response_format}
+            voice_map_sent[speaker] = selected
+            _logger.info("VieNeu-TTS segment %d | %s | %s | %s", index + 1, speaker, selected, chunk[:40].replace("\n", " "))
             # ref_audio is not part of the standard OpenAI-compatible speech schema.
             # Keep it in local configuration, but never send an unsupported parameter.
             request = urllib.request.Request(base_url.rstrip("/") + "/v1/audio/speech",
@@ -203,17 +272,31 @@ def synthesize(text: str, output_path: str | Path, *, base_url: str = DEFAULT_BA
             raise ValueError(f"Định dạng audio không được hỗ trợ: {response_format}")
         proc = subprocess.run([ffmpeg, "-y", *inputs, "-filter_complex", graph, "-map", "[out]", "-c:a", codec, "-f", response_format, str(merged_path)], capture_output=True, timeout=timeout, check=False)
         if proc.returncode or not merged_path.exists() or not merged_path.stat().st_size: raise RuntimeError("ffmpeg không thể ghép các đoạn VieNeu-TTS.")
-        filters = {"warm_story": "equalizer=f=180:t=q:w=1:g=2,acompressor=threshold=-18dB:ratio=2", "dark_thriller": "equalizer=f=120:t=q:w=1:g=3,lowpass=f=9000,acompressor=threshold=-20dB:ratio=2.5"}
-        if postprocess_preset in filters:
+        # Keep the provider-level public API functional for direct callers. The
+        # desktop pipeline passes an empty preset and applies one shared pass later.
+        provider_filters = {
+            "warm_story": "highpass=f=70,equalizer=f=180:t=q:w=1:g=4,equalizer=f=3200:t=q:w=0.8:g=2,acompressor=threshold=-20dB:ratio=2:attack=20:release=250",
+            "dark_thriller": "highpass=f=90,equalizer=f=220:t=q:w=1:g=-5,lowpass=f=4200,acompressor=threshold=-24dB:ratio=3:attack=10:release=300",
+        }
+        if postprocess_preset in {None, "", "Không hậu kỳ"}:
+            postprocess_preset = ""
+        if postprocess_preset:
+            if postprocess_preset not in provider_filters:
+                raise RuntimeError("Preset hậu kỳ FFmpeg không được hỗ trợ.")
             processed = output.with_name(f".{output.stem}.{uuid.uuid4().hex}.post.tmp.{response_format}")
-            proc = subprocess.run([ffmpeg, "-y", "-i", str(merged_path), "-af", filters[postprocess_preset], "-c:a", codec, "-f", response_format, str(processed)], capture_output=True, timeout=timeout, check=False)
+            command = [ffmpeg, "-y", "-i", str(merged_path), "-af", provider_filters[postprocess_preset],
+                       "-c:a", codec, "-f", response_format, str(processed)]
+            _logger.info("VieNeu audio postprocess start: preset=%s command=%r", postprocess_preset, command)
+            proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+            _logger.info("VieNeu audio postprocess finished: preset=%s exit_code=%d",
+                         postprocess_preset, proc.returncode)
             if proc.returncode or not processed.exists() or not processed.stat().st_size:
                 processed.unlink(missing_ok=True)
-                raise RuntimeError("Không áp dụng được preset hậu kỳ VieNeu-TTS.")
+                raise RuntimeError(f"Không áp dụng được preset hậu kỳ VieNeu-TTS (exit code {proc.returncode}).")
             processed.replace(merged_path)
             processed = merged_path
         processed.replace(output)
-        return {"audio_path": str(output), "segments": len(files)}
+        return {"audio_path": str(output), "segments": len(files), "voice_map_sent": voice_map_sent}
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise RuntimeError("Không kết nối được VieNeu-TTS; hãy bật server và kiểm tra URL.") from exc
     finally:

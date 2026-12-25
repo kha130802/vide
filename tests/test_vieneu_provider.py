@@ -17,14 +17,102 @@ def test_parse_labeled_and_default_segments():
         ("narrator", "Đoạn kể."), ("nam", "Xin chào."), ("hanh", "Tôi đây.")]
 
 
+def test_parse_role_tags_case_insensitive_inline_and_clean_text():
+    assert parse_segments("[NARRATOR] Lời dẫn. [NAM] Chào bạn.\n[Hanh] Tôi đây.") == [
+        ("narrator", "Lời dẫn."), ("nam", "Chào bạn."), ("hanh", "Tôi đây.")]
+
+
+def test_literal_and_real_newlines_never_leave_spoken_stray_n(tmp_path):
+    import io
+    import subprocess
+    from src.backend.creative_support_service import sanitize_tts_text
+
+    literal = r"[narrator] Mở đầu.\n[narrator] a_b_c.pdf đã được mở."
+    actual = "[narrator] Mở đầu.\n[narrator] Nối tiếp câu chuyện."
+    assert sanitize_tts_text(literal) == "[narrator] Mở đầu.\n[narrator] a b c PDF đã được mở."
+    assert sanitize_tts_text("n\\n[NAM] n Chào bạn.\\r\\n[hanh] e-nờ rời") == "\n[NAM] Chào bạn.\n[hanh] e-nờ rời"
+    assert sanitize_tts_text("[narrator] Câu trước.\\n[n] [NAM] Câu sau.") == "[narrator] Câu trước.\n[n] [NAM] Câu sau."
+    assert parse_segments(actual) == [("narrator", "Mở đầu.\nNối tiếp câu chuyện.")]
+
+    requests = []
+
+    def open_audio(request, timeout):
+        requests.append(json.loads(request.data.decode("utf-8")))
+        return io.BytesIO(b"fake wav")
+
+    def run(command, **kwargs):
+        Path(command[-1]).write_bytes(b"joined audio")
+        return subprocess.CompletedProcess(command, 0)
+
+    with patch("src.backend.vieneu_tts_provider.urllib.request.urlopen", side_effect=open_audio), \
+         patch("src.backend.vieneu_tts_provider.shutil.which", return_value="ffmpeg"), \
+         patch("src.backend.vieneu_tts_provider.subprocess.run", side_effect=run):
+        synthesize(literal, tmp_path / "clean.mp3", voices=[],
+                   voice_map={"narrator": "voice-n"})
+    assert len(requests) == 1
+    assert requests[0]["input"] == "Mở đầu.\na b c PDF đã được mở."
+    assert not any(line.strip().casefold() == "n" for line in requests[0]["input"].splitlines())
+
+
+def test_single_voice_mode_strips_all_role_tags_and_uses_one_primary_voice(tmp_path):
+    import io
+    import subprocess
+
+    sent = []
+    def open_audio(request, timeout):
+        sent.append(json.loads(request.data.decode("utf-8")))
+        return io.BytesIO(b"fake wav")
+    def run(command, **kwargs):
+        Path(command[-1]).write_bytes(b"joined audio")
+        return subprocess.CompletedProcess(command, 0)
+
+    with patch("src.backend.vieneu_tts_provider.urllib.request.urlopen", side_effect=open_audio), \
+         patch("src.backend.vieneu_tts_provider.shutil.which", return_value="ffmpeg"), \
+         patch("src.backend.vieneu_tts_provider.subprocess.run", side_effect=run):
+        synthesize(r"[narrator] Kể.\n[NAM] Chào.\n[Hanh] Đáp.", tmp_path / "single.mp3",
+                   role_mode="single", voice_map={"narrator": "n-id", "nam": "m-id", "hanh": "h-id"},
+                   voices=[{"id": "n-id", "voice": "voice-n"}, {"id": "m-id", "voice": "voice-m"},
+                           {"id": "h-id", "voice": "voice-h"}])
+
+    assert len(sent) == 1
+    assert sent[0]["voice"] == "voice-n"
+    assert sent[0]["input"] == "Kể.\nChào.\nĐáp."
+    assert not any(f"[{role}]" in sent[0]["input"] for role in ("narrator", "nam", "hanh"))
+
+
+def test_role_segment_counts_use_parsed_segments():
+    from src.backend.vieneu_tts_provider import role_segment_counts
+    assert role_segment_counts("[narrator] A.\n[nam] B.\n[nam] C.\n[hanh] D.") == {
+        "narrator": 1, "nam": 2, "hanh": 1}
+
+
 def test_preview_split_preserves_speaker_tags_and_sentence_order():
     from src.backend.vieneu_tts_provider import split_preview_text
     preview, remainder = split_preview_text("[nam] " + "Nam nói câu ngắn. " * 24 + "[hanh] " + "Hạnh đáp một câu dài.")
     assert preview.startswith("[nam]")
-    assert remainder.startswith("[hanh]")
-    assert preview.count("Nam nói câu ngắn.") == 24
-    assert "Nam nói câu ngắn." not in remainder
+    assert remainder.startswith("[nam]")
+    assert remainder.endswith("[hanh] Hạnh đáp một câu dài.")
+    assert preview.count("Nam nói câu ngắn.") < 24
+    assert preview.count("Nam nói câu ngắn.") + remainder.count("Nam nói câu ngắn.") == 24
     assert preview.endswith(".") and remainder.endswith(".")
+
+
+def test_preview_split_repeats_active_speaker_after_boundary():
+    from src.backend.vieneu_tts_provider import parse_segments, split_preview_text
+
+    source = "[narrator] " + "Kể một câu. " * 40 + "[nam] Anh ấy trả lời. [hanh] Cô ấy đáp."
+    preview, remainder = split_preview_text(source, target_words=35)
+    assert preview.startswith("[narrator]")
+    assert remainder.startswith("[narrator]")
+    assert "[nam] Anh ấy trả lời." in remainder
+    assert "[hanh] Cô ấy đáp." in remainder
+    assert parse_segments(preview)[0][0] == "narrator"
+    assert [role for role, _ in parse_segments(remainder)] == ["narrator", "nam", "hanh"]
+
+
+def test_single_voice_parser_removes_tags_case_insensitively():
+    assert parse_segments(r"[Narrator] A.\n[NAM] B.\n[Hanh] C.", role_mode="single") == [
+        ("narrator", "A.\nB.\nC.")]
 
 
 def test_parse_long_segment_splits():
@@ -56,6 +144,37 @@ def test_synthesize_posts_utf8_voices_and_ref_audio_fallback(tmp_path):
     assert "Authorization" not in bodies[0][2]
     assert bodies[0][1]["input"].encode("utf-8").decode("utf-8") == "Xin chào."
     assert bodies[0][1]["response_format"] == "wav"
+
+
+def test_synthesize_routes_three_roles_to_distinct_voice_ids(tmp_path, caplog):
+    import io
+    import subprocess
+
+    caplog.set_level("INFO", logger="src.backend.vieneu_tts_provider")
+    requests = []
+    def open_audio(request, timeout):
+        requests.append(json.loads(request.data.decode("utf-8")))
+        return io.BytesIO(b"fake wav")
+    def run(command, **kwargs):
+        Path(command[-1]).write_bytes(b"joined audio")
+        return subprocess.CompletedProcess(command, 0)
+
+    script = "[narrator] Lời dẫn mở đầu.\n[NAM] Tôi là Nam.\n[Hanh] Tôi là Hạnh."
+    voices = [{"id": "n-id", "voice": "voice-n"}, {"id": "m-id", "voice": "voice-m"},
+              {"id": "h-id", "voice": "voice-h"}]
+    with patch("src.backend.vieneu_tts_provider.urllib.request.urlopen", side_effect=open_audio), \
+         patch("src.backend.vieneu_tts_provider.shutil.which", return_value="ffmpeg"), \
+         patch("src.backend.vieneu_tts_provider.subprocess.run", side_effect=run):
+        result = synthesize(script, tmp_path / "roles.mp3", voices=voices,
+                            voice_map={"narrator": "n-id", "nam": "m-id", "hanh": "h-id"})
+
+    assert [request["voice"] for request in requests] == ["voice-n", "voice-m", "voice-h"]
+    assert [request["input"] for request in requests] == ["Lời dẫn mở đầu.", "Tôi là Nam.", "Tôi là Hạnh."]
+    assert len({request["voice"] for request in requests}) == 3
+    assert result["voice_map_sent"] == {"narrator": "voice-n", "nam": "voice-m", "hanh": "voice-h"}
+    assert "VieNeu-TTS segment 1 | narrator | voice-n | Lời dẫn mở đầu." in caplog.text or not caplog.text
+    assert "VieNeu-TTS segment 2 | nam | voice-m | Tôi là Nam." in caplog.text or not caplog.text
+    assert "VieNeu-TTS segment 3 | hanh | voice-h | Tôi là Hạnh." in caplog.text or not caplog.text
 
 
 def test_ffmpeg_reencodes_adds_pause_and_runs_preset(tmp_path):
@@ -130,10 +249,11 @@ def test_synthesize_with_missing_ref_audio_falls_back_and_cleans_chunks(tmp_path
     with patch("src.backend.vieneu_tts_provider.urllib.request.urlopen", side_effect=open_audio), \
          patch("src.backend.vieneu_tts_provider.shutil.which", return_value="ffmpeg"), \
          patch("src.backend.vieneu_tts_provider.subprocess.run", side_effect=run):
-        synthesize("[nam] Test.", output, voices=[{"id": "nam", "voice": "preset-nam", "ref_audio": str(tmp_path / "missing.wav")}],
-                   voice_map={"nam": "nam"}, postprocess_preset=None)
+        result = synthesize("[nam] Test.", output, voices=[{"id": "nam", "voice": "preset-nam", "ref_audio": str(tmp_path / "missing.wav")}],
+                            voice_map={"nam": "nam"}, postprocess_preset=None)
 
     assert json.loads(requests[0].data.decode("utf-8"))["voice"] == "preset-nam"
+    assert result["voice_map_sent"] == {"nam": "preset-nam"}
     assert "Không tìm thấy ref_audio" in caplog.text
     assert output.read_bytes() == b"merged audio"
     assert all(not path.exists() for path in created)

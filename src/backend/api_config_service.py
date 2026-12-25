@@ -180,10 +180,11 @@ def load_provider_ui_meta(config_path: Path | None = None) -> dict[str, Any]:
                 "selected_models": data.get("selected_models") if isinstance(data.get("selected_models"), dict) else {},
                 "custom_models": data.get("custom_models") if isinstance(data.get("custom_models"), dict) else {},
                 "llm_protocols": data.get("llm_protocols") if isinstance(data.get("llm_protocols"), dict) else {},
+                "llm_settings": data.get("llm_settings") if isinstance(data.get("llm_settings"), dict) else {},
             }
     except (OSError, ValueError, TypeError):
         pass
-    return {"selected_models": {}, "custom_models": {}, "llm_protocols": {}}
+    return {"selected_models": {}, "custom_models": {}, "llm_protocols": {}, "llm_settings": {}}
 
 
 def _save_provider_ui_meta(
@@ -194,6 +195,7 @@ def _save_provider_ui_meta(
     vendor: str | None = None,
     custom_model_ids: list[str] | None = None,
     llm_protocol: str | None = None,
+    llm_settings: dict[str, Any] | None = None,
 ) -> None:
     meta = load_provider_ui_meta(config_path)
     if provider_id and selected_model_id:
@@ -204,6 +206,8 @@ def _save_provider_ui_meta(
         meta["llm_protocols"][provider_id] = llm_protocol
     elif provider_id:
         meta["llm_protocols"].pop(provider_id, None)
+    if provider_id and isinstance(llm_settings, dict):
+        meta.setdefault("llm_settings", {}).setdefault(provider_id, {}).update(dict(llm_settings))
     _atomic_write_json(_ui_meta_path(config_path), meta)
 
 
@@ -291,6 +295,55 @@ def get_llm_protocol(provider_id: str, *, config_path: Path | None = None) -> st
         "llm_protocols"
     ].get(provider_id)
     return protocol if protocol in LLM_PROTOCOLS else None
+
+
+def get_llm_settings(provider_id: str, model_id: str = "", *, config_path: Path | None = None) -> dict[str, Any]:
+    """Load UI-only runtime settings saved for one provider/profile and model."""
+    values = load_provider_ui_meta(config_path or (get_writable_data_dir() / "api_config.json"))[
+        "llm_settings"
+    ].get(provider_id, {})
+    if not isinstance(values, dict):
+        return {}
+    selected = values.get(str(model_id), {}) if model_id else values
+    return dict(selected) if isinstance(selected, dict) else {}
+
+
+def save_llm_settings(provider_id: str, settings: dict[str, Any], *, model_id: str = "",
+                      config_path: Path | None = None) -> bool:
+    """Persist effort and timeout controls without changing the API contract."""
+    target = config_path or (get_writable_data_dir() / "api_config.json")
+    clean = dict(settings)
+    effort = str(clean.get("effort", "") or "")
+    if effort not in {"", "minimal", "low", "medium", "high"}:
+        return False
+    try:
+        connect_timeout = max(15, min(30, int(clean.get("connect_timeout", 20))))
+        raw_read_timeout = clean.get("read_timeout")
+        read_timeout = (None if raw_read_timeout in (None, "") else
+                        max(300, min(3600, int(raw_read_timeout))))
+        raw_max_tokens = clean.get("max_tokens")
+        max_tokens = (None if raw_max_tokens in (None, "") else
+                      max(1024, min(128000, int(raw_max_tokens))))
+    except (TypeError, ValueError):
+        return False
+    clean.update(effort=effort, connect_timeout=connect_timeout, read_timeout=read_timeout,
+                 max_tokens=max_tokens, stream=bool(clean.get("stream", True)))
+    with _CONFIG_LOCK:
+        meta = load_provider_ui_meta(target)
+        settings_by_provider = meta.setdefault("llm_settings", {})
+        if model_id:
+            provider_settings = settings_by_provider.setdefault(provider_id, {})
+            if not isinstance(provider_settings, dict):
+                provider_settings = {}
+                settings_by_provider[provider_id] = provider_settings
+            provider_settings[str(model_id)] = clean
+        else:
+            settings_by_provider[provider_id] = clean
+        try:
+            _atomic_write_json(_ui_meta_path(target), meta)
+            return True
+        except OSError:
+            return False
 
 
 def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
