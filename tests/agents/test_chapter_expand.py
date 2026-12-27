@@ -238,6 +238,31 @@ def test_completed_chapter_is_preserved_and_writer_reads_bible_before_next():
     assert len(out) == 2
 
 
+def test_chapter_two_review_gets_locked_bible_beats_hook_and_fail_checklist():
+    bible = {"topic": "story", "characters": [{"name": "Lan"}], "plot_summaries": []}
+    completed_beats = [{"chapter_index": 1, "beats": ["Lan tìm thư"], "completed_chapter_text": "Lan tìm thư."}]
+    review = analyze_consistency_review(
+        body_with_words(1501, "draft"), story_bible=bible, completed_beats=completed_beats,
+        previous_chapter_hook="Lan vừa bước lên tàu.", chapter_index=2, total_chapters=3,
+    )
+    prompt = review["review_prompt"]
+    assert review["reviewed_against"]["story_bible_available"] is True
+    assert review["reviewed_against"]["completed_beats_available"] is True
+    assert review["reviewed_against"]["previous_chapter_hook_available"] is True
+    assert '"name": "Lan"' in prompt and "Lan tìm thư" in prompt
+    assert "Lan vừa bước lên tàu." in prompt
+    assert "Sai dù chỉ một tên nhân vật hoặc cách xưng hô" in prompt
+    assert "Nhảy ngược thời gian" in prompt and "Lặp lại biến cố chính" in prompt
+    assert "Bad Ending" in prompt and "-> FAIL" in prompt
+
+
+def test_missing_continuity_review_inputs_are_fail_closed():
+    review = analyze_consistency_review(body_with_words(1501), chapter_index=2, total_chapters=3)
+    assert review["verdict"] == "FAIL"
+    assert review["rewrite_required"] is True
+    assert {note["category"] for note in review["notes"]} >= {"continuity_fail"}
+
+
 def test_consistency_review_runs_after_expand_before_summary_and_stays_out_of_project_state():
     project = {"status": "generating", "chapters": [], "checkpoint": {}}
     calls = []

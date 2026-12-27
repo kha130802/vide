@@ -21,5 +21,5 @@ Quay lại [CODEBASE_MAP.md](../CODEBASE_MAP.md). Chỉ đọc lát cắt dòng 
 ## 4. Rà soát nhất quán & tóm tắt sau khi viết (L405–L918)
 - Pattern rà soát (L410–L485): `_META_LEAKS`, `_SENSORY_MOTIFS`, `_VAGUE_DETAIL_PATTERNS`, `_ACTION_SEQUENCES`, `_LOCKED_DOOR_PATTERN`, `_INTACT_SEAL_PATTERN`, `_BOUND_HANDS_PATTERN`.
 - `_check_physical_contradictions` (L488–L535): bắt mâu thuẫn vật lý liền kề (cửa khóa/chốt trong, niêm phong còn nguyên, tay bị trói).
-- `analyze_consistency_review` (L538–L841): kiểm tra thiếu beat, hụt < 1400 từ, lộ nhãn meta, ký tự `*`, lặp cảm giác/động tác (cửa sổ 900 ký tự), câu dài > 40 từ, sáo ngữ thể loại, đối chiếu `story_bible` — không sửa draft gốc.
+- `analyze_consistency_review` (L538–L841): continuity/ending alignment mới bật FAIL cứng; góp ý văn phong và dấu hiệu tự động khác là ghi chú mềm, không tự yêu cầu viết lại toàn chương.
 - `analyze_summary` (L844–L876), `build_creative_guidance` (L879–L918): helper thuần in-memory, không gọi mạng hay ghi đĩa.

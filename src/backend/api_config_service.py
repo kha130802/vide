@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -350,17 +351,34 @@ def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     temp_name = None
     try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False) as stream:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
             temp_name = stream.name
             json.dump(data, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_name, target)
-    except OSError:
+        max_attempts = 5
+        for attempt in range(max_attempts):
+            try:
+                os.replace(temp_name, target)
+                temp_name = None
+                return
+            except PermissionError:
+                if attempt >= max_attempts - 1:
+                    raise
+                time.sleep(0.02 + 0.01 * attempt)
+    finally:
         if temp_name:
-            try: os.unlink(temp_name)
-            except OSError: pass
-        raise
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
 
 
 def save_api_provider(provider: dict[str, Any], *, config_path: Path | None = None):

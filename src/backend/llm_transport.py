@@ -10,6 +10,7 @@ import http.client
 import json
 import logging
 import re
+import select
 import socket
 import ssl
 import time
@@ -36,8 +37,9 @@ class LLMConnectTimeout(TimeoutError):
 
 class LLMReadTimeout(TimeoutError):
     """No response bytes arrived before read_timeout."""
-    def __init__(self, waited: float = 0.0):
+    def __init__(self, waited: float = 0.0, *, received: int = 0):
         self.waited = float(waited)
+        self.received = int(received)
         super().__init__(f"read timeout after {self.waited:.1f}s")
 
 
@@ -222,10 +224,23 @@ def format_empty_response_message(diagnostics: dict[str, Any], *, model_effort: 
     return f"API LLM không trả về văn bản hợp lệ ({summary}{detail})."
 
 
+def _close_response(response: Any) -> None:
+    """Close a response before abandoning a timed-out buffered reader."""
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
 def _open_request(request: urllib.request.Request, *, connect_timeout: float,
                   read_timeout: float):
     """Open with a short connect timeout and a separately extended socket timeout."""
     timeout = max(15.0, float(connect_timeout))
+    socket_read_timeout = max(1.0, float(read_timeout))
+    _logger.info("LLM transport timeout configured: connect_timeout=%ss read_timeout=%ss",
+                 timeout, socket_read_timeout)
     # Preserve monkeypatch-friendly tests and integrations that replace urlopen;
     # production uses a custom opener to switch socket timeout after connect.
     if urllib.request.urlopen is not _ORIGINAL_URLOPEN:
@@ -242,7 +257,10 @@ def _open_request(request: urllib.request.Request, *, connect_timeout: float,
             except (socket.timeout, TimeoutError) as exc:
                 raise LLMConnectTimeout from exc
             if self.sock is not None:
-                self.sock.settimeout(max(1.0, float(read_timeout)))
+                # HTTPConnection leaves the connect timeout on the live socket.
+                self.sock.settimeout(socket_read_timeout)
+                _logger.info("LLM transport timeout: connect_timeout=%ss read_timeout=%ss protocol=http",
+                             timeout, socket_read_timeout)
 
         def getresponse(self):
             try:
@@ -259,7 +277,10 @@ def _open_request(request: urllib.request.Request, *, connect_timeout: float,
             except (socket.timeout, TimeoutError) as exc:
                 raise LLMConnectTimeout from exc
             if self.sock is not None:
-                self.sock.settimeout(max(1.0, float(read_timeout)))
+                # HTTPConnection leaves the connect timeout on the live socket.
+                self.sock.settimeout(socket_read_timeout)
+                _logger.info("LLM transport timeout: connect_timeout=%ss read_timeout=%ss protocol=https",
+                             timeout, socket_read_timeout)
 
         def getresponse(self):
             try:
@@ -273,8 +294,8 @@ def _open_request(request: urllib.request.Request, *, connect_timeout: float,
 
     class SplitHTTPSHandler(urllib.request.HTTPSHandler):
         def https_open(self, req):
-            return self.do_open(SplitHTTPSConnection, req, context=self._context,
-                                check_hostname=self._check_hostname)
+            context = self._context or ssl.create_default_context()
+            return self.do_open(SplitHTTPSConnection, req, context=context)
 
     if not any(key.lower() == "content-type" for key in request.headers):
         request.add_header("Content-Type", "application/json")
@@ -295,11 +316,21 @@ def _response_chunks(response: Any, *, read_timeout: float, cancel_event: Any,
     raw = getattr(fp, "raw", None)
     sock = getattr(raw, "_sock", None)
     read1 = getattr(response, "read1", None)
+    received = 0
     if sock is None or not callable(read1):
         # Lightweight file-like test doubles do not expose a socket.
         if _cancelled(cancel_event):
             raise LLMCancelled("cancelled")
-        chunk = response.read()
+        try:
+            chunk = response.read()
+        except (socket.timeout, TimeoutError) as exc:
+            _close_response(response)
+            raise LLMReadTimeout(0.0) from exc
+        except OSError as exc:
+            if "cannot read from timed out object" not in str(exc).casefold():
+                raise
+            _close_response(response)
+            raise LLMReadTimeout(0.0) from exc
         if chunk:
             if on_progress:
                 on_progress(len(chunk))
@@ -307,24 +338,45 @@ def _response_chunks(response: Any, *, read_timeout: float, cancel_event: Any,
         return
     last_data = time.monotonic()
     poll_timeout = min(1.0, max(0.1, float(read_timeout)))
-    sock.settimeout(poll_timeout)
     while True:
         if _cancelled(cancel_event):
             raise LLMCancelled("cancelled")
         try:
+            # Wait for readability without changing the socket timeout. A
+            # socket timeout poisons BufferedReader and must be terminal.
+            fileno = getattr(sock, "fileno", None)
+            if callable(fileno) and fileno() >= 0:
+                readable, _, _ = select.select([sock], [], [], poll_timeout)
+                if not readable:
+                    if on_wait:
+                        on_wait(time.monotonic() - last_data)
+                    if time.monotonic() - last_data >= float(read_timeout):
+                        _close_response(response)
+                        raise LLMReadTimeout(time.monotonic() - last_data, received=received)
+                    continue
             chunk = read1(65536)
-        except (socket.timeout, TimeoutError):
+        except (socket.timeout, TimeoutError) as exc:
             if _cancelled(cancel_event):
                 raise LLMCancelled("cancelled")
             waited = time.monotonic() - last_data
             if on_wait and int(waited) > 0:
                 on_wait(waited)
-            if waited >= float(read_timeout):
-                raise LLMReadTimeout(waited)
-            continue
+            # A timed-out buffered reader cannot be safely read again: close it
+            # immediately rather than triggering OSError on the next line.
+            _close_response(response)
+            raise LLMReadTimeout(waited, received=received) from exc
+        except OSError as exc:
+            if "cannot read from timed out object" not in str(exc).casefold():
+                raise
+            waited = time.monotonic() - last_data
+            if on_wait and int(waited) > 0:
+                on_wait(waited)
+            _close_response(response)
+            raise LLMReadTimeout(waited, received=received) from exc
         if not chunk:
             return
         last_data = time.monotonic()
+        received += len(chunk)
         if on_progress:
             on_progress(len(chunk))
         yield chunk
@@ -684,7 +736,7 @@ def request_text(url: str, payload: dict[str, Any], headers: dict[str, str], *,
                     line = line.rstrip(b"\r")
                     if not line:
                         if data_lines:
-                            data = b"\n".join(data_lines).decode("utf-8", errors="replace")
+                            data = b"\n".join(data_lines).decode("utf-8")
                             data_lines.clear()
                             should_return, _ = _process_data_payload(data)
                             if should_return:
@@ -708,7 +760,7 @@ def request_text(url: str, payload: dict[str, Any], headers: dict[str, str], *,
                 if trailing.startswith(b"data:"):
                     data_lines.append(trailing[5:].lstrip())
             if data_lines:
-                data = b"\n".join(data_lines).decode("utf-8", errors="replace")
+                data = b"\n".join(data_lines).decode("utf-8")
                 data_lines.clear()
                 _process_data_payload(data)
             if terminated:

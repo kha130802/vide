@@ -5,6 +5,7 @@ network calls and never persist input, credentials, or generated guidance.
 """
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -72,7 +73,9 @@ CRAFT_RULES = """CRAFT — KỸ THUẬT KỂ CHUYỆN VIDEO/AUDIO
 - Giữ logic vị trí và trạng thái vật lý giữa các câu liền kề: người đã gài chốt từ mặt trong không thể bước ra hành lang nếu chưa mở/tháo chốt hoặc có giải thích siêu nhiên; băng niêm phong còn nguyên không thể bị mở hé trước khi bị cắt/đứt; vật chứng đã để tại phòng A không tự xuất hiện ở phòng B nếu chưa có hành động di chuyển hoặc lý giải rõ ràng.
 - Không dùng ký tự dấu sao (*) hay định dạng Markdown (*in nghiêng*, **in đậm**, danh sách dấu *) trong văn xuôi vì TTS sẽ đọc ra ký tự.
 - Đạo cụ, manh mối, mục tiêu và chữ xuất hiện trong truyện phải được gọi tên/nêu nội dung cụ thể; không viết né như “thứ cần tìm”, “vài từ ngắn ngủi”, “một dòng chữ” nếu chưa trích nội dung.
-- Tối ưu TTS: xen câu tả với câu ngắn dưới 10–12 từ ở đoạn căng thẳng, giật mình hoặc đối thoại; tránh câu quá 35–40 từ."""
+- Tối ưu TTS: xen câu tả với câu ngắn dưới 10–12 từ ở đoạn căng thẳng, giật mình hoặc đối thoại; tránh câu quá 35–40 từ.
+- Với truyện kinh dị/tâm lý: hạn chế độc thoại tự biện luận hoặc giải thích hợp lý dài dòng; đẩy nỗi sợ qua phản ứng ngắn, chi tiết vật lý cụ thể và khoảng lặng. Đan xen câu ngắn tạo căng thẳng với câu vừa dựng không khí; tránh chuỗi câu cụt cùng nhịp.
+- Khi kể ngôi thứ nhất, tránh lặp “Tôi” ở đầu câu; ưu tiên lược chủ ngữ hoặc chuyển chủ thể sang cảnh vật, âm thanh, bộ phận cơ thể hay vật thể. Bỏ “tôi thấy/nghe/nhận ra/cảm thấy” nếu không thêm sắc thái riêng."""
 
 ANTI_SLOP_RULES = """ANTI-SLOP — CẤM LỌT VÀO VĂN XUÔI
 - Không dùng các nhãn meta/cấu trúc: “mục tiêu tức thời”, “trở ngại là”, “trở ngại lớn nhất”, “hệ quả của”, “mức độ căng thẳng chạm đỉnh”, “khoảnh khắc quyết định”, “ngữ khí”, “trạng thái tâm lý”. Hãy thể hiện ý bằng hành động hoặc thoại tự nhiên.
@@ -83,6 +86,46 @@ VOICE_SAMPLE = """Mưa gõ lên mái tôn lúc Lan tìm thấy chiếc chìa kh�
 
 # UI metadata is deliberately kept separate from story_bible/project_state JSON
 # contracts. Defaults mirror the existing optional creative-support controls.
+CONTINUITY_REVIEW_CHECKLIST = (
+    "CHỈ đánh FAIL cứng khi đứt mạch hook nối chương trước; sai tên nhân vật/địa danh/số đạo cụ đã khóa; mâu thuẫn sự kiện thực tế không mang tính siêu nhiên; hoặc lặp lại nguyên cả cảnh hành động đã khép ở chương trước. Sai dù chỉ một tên nhân vật hoặc cách xưng hô đã khóa; Nhảy ngược thời gian hoặc Lặp lại biến cố chính chỉ FAIL khi có bằng chứng rõ ràng và không phải hồi tưởng/ý đồ siêu nhiên.",
+    "Không đánh FAIL vì hiện tượng siêu nhiên/bí ẩn có chủ ý hoặc đã được gieo (ví dụ cửa hé mở dù niêm phong còn nguyên, đồng hồ đứng ở một giờ bất thường); coi đó là diễn biến kinh dị, trừ khi có bằng chứng rõ ràng đây là lỗi continuity thực tế ngoài ý đồ thể loại.",
+    "Nhân vật nhắc lại, kiểm tra hoặc đối chiếu manh mối/sự kiện cũ (ví dụ xe máy, mũ đỏ, dấu giày) không phải lặp sự kiện. Chỉ FAIL nếu nguyên cả cảnh hành động đã kết thúc được tái diễn như mới.",
+    "Góp ý văn phong, nhịp câu, câu ngắn/dài, lặp cách mở câu hoặc mức độ giải thích chỉ là WARN/ghi chú mềm; tuyệt đối không dùng chúng làm lý do FAIL hay yêu cầu viết lại toàn chương.",
+    "Ở chương cuối chọn Bad Ending mà còn kết mở, healing/chữa lành hoặc hy vọng an ủi -> FAIL.",
+)
+
+
+def build_continuity_review_prompt(*, story_bible: Any, completed_beats: Any,
+                                   previous_chapter_hook: Any, draft: Any,
+                                   chapter_index: Any, total_chapters: Any,
+                                   ending: Any = "") -> str:
+    """Build an independent, fail-closed review prompt for continuation chapters."""
+    checklist = "\n".join(f"- {item}" for item in CONTINUITY_REVIEW_CHECKLIST)
+    return (
+        "SUB-AGENT RÀ SOÁT NỐI CHƯƠNG — kiểm tra độc lập, dựa trên bằng chứng, không suy diễn lỗi.\n"
+        f"Đang rà Chương {chapter_index}/{total_chapters}; ending đã chọn: {str(ending or '').strip() or 'không nêu'}.\n"
+        "Chỉ PASS/FAIL theo tiêu chí cứng được đánh dấu FAIL trong checklist; thiếu bằng chứng hoặc góp ý chủ quan không phải FAIL. "
+        "Góp ý mềm ghi riêng trong warnings và không yêu cầu viết lại toàn chương.\n"
+        "CHECKLIST (chỉ tiêu chí ghi rõ FAIL mới là FAIL; các mục còn lại là WARN/ghi chú mềm):\n" + checklist + "\n"
+        "STORY BIBLE ĐÃ KHÓA TỪ CHƯƠNG 1 (giữ nguyên dữ liệu, bao gồm tên, xưng hô, địa danh, ngày/thời gian, đạo cụ):\n"
+        + json.dumps(story_bible, ensure_ascii=False) + "\n"
+        "completed_beats từ Chương 1 đến N-1; đây là lịch sử tham chiếu, không cấm nhân vật nhắc lại/đối chiếu manh mối. "
+        "Chỉ không được tái diễn nguyên cả cảnh hành động đã khép:\n"
+        + json.dumps(completed_beats, ensure_ascii=False) + "\n"
+        "Hook cuối Chương N-1, điểm nối trực tiếp bắt buộc:\n"
+        + str(previous_chapter_hook or "") + "\n"
+        "Bản thảo Chương N cần rà soát (dữ liệu):\n" + str(draft or "") + "\n\n"
+        "Chỉ trả JSON hợp lệ đúng dạng: {\"verdict\":\"PASS|FAIL\",\"failures\":[\"...\"],"
+        "\"rewrite_instruction\":\"...\",\"warnings\":[\"...\"],"
+        "\"memory_updates\":{\"characters\":[],\"timeline\":{\"chapter_index\":0,\"time_of_day\":\"\",\"timestamp_label\":\"\"},"
+        "\"locked_props\":[],\"hooks\":{\"unresolved\":[],\"resolved\":[]}}}. "
+        "memory_updates: chỉ trích dữ kiện tường minh trong bản thảo; characters gồm nhân vật mới/đổi trạng thái với name_or_role, gender, pronouns, status, last_seen_chapter; "
+        "locked_props gồm name, details, state, location; hooks chỉ ghi unresolved mới mở và resolved đã khép. Không chắc thì để trống. "
+        "Khi FAIL cứng, nêu rõ căn cứ và yêu cầu viết lại TOÀN BỘ chương. "
+        "Góp ý văn phong chỉ ghi trong warnings, không được đổi verdict thành FAIL hay yêu cầu viết lại; không áp dụng điều kiện POV/ngôi thứ nhất nếu bản thảo không dùng ngôi thứ nhất."
+    )
+
+
 CREATIVE_AGENT_METADATA: dict[str, dict[str, Any]] = {
     "outline_pacing": {
         "title": "Dàn ý & Nhịp truyện",
@@ -513,6 +556,51 @@ _FREE_HANDS_ACTION_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 _CONCESSIVE_PATTERN = re.compile(r"\b(?:dù|mặc dù|dẫu|bất chấp|tự bật|ảo ảnh|siêu nhiên)\b", flags=re.IGNORECASE)
+
+
+def _locked_fact_findings(text: str, bible: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Deterministic, conservative checks for explicit locked facts."""
+    findings: list[dict[str, str]] = []
+    lowered = text.casefold()
+    for character in bible.get("characters", []) if isinstance(bible.get("characters", []), list) else []:
+        if not isinstance(character, Mapping):
+            continue
+        name = _clean(character.get("name") or character.get("name_or_role"), 120)
+        pronouns = character.get("pronouns")
+        gender = _clean(character.get("gender"), 40).casefold()
+        if not name or name.casefold() not in lowered:
+            continue
+        window = text[max(0, lowered.find(name.casefold()) - 45):lowered.find(name.casefold()) + len(name) + 90]
+        locked = [str(item).casefold() for item in pronouns] if isinstance(pronouns, list) else [str(pronouns).casefold()] if pronouns else []
+        feminine = gender in {"female", "woman", "nữ", "f"} or any(x in {"cô", "chị", "bà", "she", "her"} for x in locked)
+        masculine = gender in {"male", "man", "nam", "m"} or any(x in {"anh", "ông", "chú", "he", "him"} for x in locked)
+        if feminine and re.search(rf"\b(?:anh|ông|chú)\s+{re.escape(name)}\b", window, re.IGNORECASE):
+            findings.append(_review_note("locked_pronoun", f"Xưng hô của {name} lệch dữ kiện giới tính/đại từ đã khóa.", window))
+        elif masculine and re.search(rf"\b(?:cô|chị|bà)\s+{re.escape(name)}\b", window, re.IGNORECASE):
+            findings.append(_review_note("locked_pronoun", f"Xưng hô của {name} lệch dữ kiện giới tính/đại từ đã khóa.", window))
+
+    last_timestamp = _clean(bible.get("last_timestamp"), 80)
+    time_match = re.search(r"\b([01]?\d|2[0-3])\s*(?:giờ|h)\s*([0-5]?\d)?\b", last_timestamp, re.IGNORECASE)
+    current_match = re.search(r"\b([01]?\d|2[0-3])\s*(?:giờ|h)\s*([0-5]?\d)?\b", text, re.IGNORECASE)
+    if time_match and current_match and not re.search(r"\b(hồi tưởng|nhớ lại|trước đó|đêm hôm trước|flashback)\b", text, re.IGNORECASE):
+        old_hour, new_hour = int(time_match.group(1)), int(current_match.group(1))
+        old_period = "sáng" if old_hour < 12 else "chiều" if old_hour < 18 else "đêm"
+        new_period = "sáng" if new_hour < 12 else "chiều" if new_hour < 18 else "đêm"
+        if old_period == "sáng" and new_period == "đêm" and new_hour >= 20:
+            findings.append(_review_note("timeline_reversal", f"Mốc {new_hour} giờ có vẻ quay ngược sau mốc đã khóa {last_timestamp}; cần dấu hồi tưởng hoặc căn cứ chuyển thời gian.", current_match.group(0)))
+    for prop in bible.get("locked_props", []) if isinstance(bible.get("locked_props", []), list) else []:
+        if not isinstance(prop, Mapping):
+            continue
+        details = _clean(prop.get("details"), 200)
+        numbers = re.findall(r"\b\d{3,}\b", details)
+        name = _clean(prop.get("name"), 100)
+        if name and name.casefold() in lowered:
+            for number in numbers:
+                variants = re.findall(rf"\b\d{{{len(number)}}}\b", text)
+                if variants and number not in variants:
+                    findings.append(_review_note("locked_prop", f"Số hiệu đạo cụ {name} lệch số đã khóa {number}.", text[max(0, lowered.find(name.casefold()) - 50):lowered.find(name.casefold()) + 150]))
+                    break
+    return findings
 _INTACT_SEAL_PATTERN = re.compile(
     r"(?:băng\s+niêm\s+phong|niêm\s+phong|dấu\s+niêm\s+phong).{0,35}(?:còn\s+nguyên|nguyên\s+vẹn|chưa\s+(?:rách|đứt|bị\s+cắt))",
     flags=re.IGNORECASE,
@@ -575,7 +663,9 @@ def analyze_consistency_review(draft: Any, *, summary: Any = "", story_bible: An
                                tts_sentence_word_limit: int = 40, genre_profile: Any = None,
                                planned_beats: Any = None, delivered_beats: Any = None,
                                min_review_words: int = CHAPTER_REVIEW_WARN_WORDS,
-                               resolved_arcs: Any = None) -> dict[str, Any]:
+                               resolved_arcs: Any = None, ending: Any = "",
+                               chapter_index: Any = 1, total_chapters: Any = None,
+                               completed_beats: Any = None, previous_chapter_hook: Any = "") -> dict[str, Any]:
     """Return evidence-backed, non-mutating edit notes for a written chapter.
 
     Checks are evidence-backed and non-mutating: exposed meta labels, repeated
@@ -696,6 +786,10 @@ def analyze_consistency_review(draft: Any, *, summary: Any = "", story_bible: An
 
     physical_findings = _check_physical_contradictions(sentences)
     notes.extend(physical_findings)
+    hard_fact_findings: list[dict[str, str]] = []
+    if bible is not None:
+        hard_fact_findings = _locked_fact_findings(text, bible)
+        notes.extend(hard_fact_findings)
 
     for pattern in _VAGUE_DETAIL_PATTERNS:
         for match in re.finditer(pattern, text, flags=re.IGNORECASE):
@@ -831,13 +925,76 @@ def analyze_consistency_review(draft: Any, *, summary: Any = "", story_bible: An
             "Kiểm tra resolved_arcs (chỉ nhắc lại như dữ kiện lịch sử, không điều tra lại): "
             + "; ".join(resolved_list)
         )
+    ending_key = str(ending or "").strip().casefold()
+    is_final = False
+    try:
+        if total_chapters is not None and int(total_chapters) >= 1:
+            is_final = int(chapter_index or 1) >= int(total_chapters)
+    except (TypeError, ValueError):
+        is_final = False
+    is_continuation = False
+    try:
+        is_continuation = int(chapter_index or 1) >= 2
+    except (TypeError, ValueError):
+        is_continuation = False
+    review_prompt = ""
+    if is_continuation:
+        checklist = "\n".join(f"- {item}" for item in CONTINUITY_REVIEW_CHECKLIST)
+        cues.extend((
+            "Continuity review received the locked Story Bible, completed_beats, and previous chapter hook; run the mandatory FAIL checklist.",
+            checklist,
+        ))
+        locked_from_first = bible.get("locked_from_chapter_1") if isinstance(bible, Mapping) else None
+        if (not isinstance(locked_from_first, Mapping)
+                or locked_from_first.get("chapter_index") != 1):
+            notes.append(_review_note("continuity_fail", "FAIL: Story Bible không được khóa từ Chương 1; phải viết lại toàn bộ chương.", "locked_chapter_1 missing"))
+        if not isinstance(completed_beats, list) or not completed_beats:
+            notes.append(_review_note("continuity_fail", "FAIL: thiếu completed_beats từ các chương trước; phải viết lại toàn bộ chương.", "completed_beats missing"))
+        if not str(previous_chapter_hook or "").strip():
+            notes.append(_review_note("continuity_fail", "FAIL: thiếu hook cuối chương trước; phải viết lại toàn bộ chương.", "previous_chapter_hook missing"))
+        if isinstance(bible, Mapping) and isinstance(completed_beats, list) and str(previous_chapter_hook or "").strip():
+            review_prompt = build_continuity_review_prompt(
+                story_bible=bible, completed_beats=completed_beats,
+                previous_chapter_hook=previous_chapter_hook, draft=draft,
+                chapter_index=chapter_index, total_chapters=total_chapters,
+                ending=ending,
+            )
+    if ending_key == "bad ending" and is_final:
+        cues.append(
+            "Kiểm tra Bad Ending chương cuối: không chấp nhận kết mở, an ủi, chữa lành hay bỏ lửng; "
+            "bắt buộc chốt hậu quả bi kịch/mất mát không thể đảo ngược."
+        )
+        tail = text[-600:] if len(text) > 600 else text
+        soft_markers = (
+            "bình yên", "thanh thản", "chữa lành", "bắt đầu lại", "ngày mai chưa biết",
+            "hẹn gặp lại", "chưa có câu trả lời", "tia hy vọng", "ánh sáng cuối",
+            "mỉm cười nhẹ nhõm", "tạm gác lại", "rồi mọi chuyện sẽ ổn",
+        )
+        for marker in soft_markers:
+            match = re.search(re.escape(marker), tail, flags=re.IGNORECASE)
+            if match:
+                evidence = tail[max(0, match.start() - 40):min(len(tail), match.end() + 60)]
+                notes.append(_review_note(
+                    "ending_alignment",
+                    (
+                        f"KHÔNG ĐẠT Bad Ending chương cuối: đoạn kết có dấu hiệu làm mềm/hy vọng/kết mở “{marker}”. "
+                        "Yêu cầu viết lại đúng chất bi kịch, hậu quả không thể đảo ngược."
+                    ),
+                    evidence,
+                ))
+                break
     return {
         "agent": "consistency_review",
         "title": "Sub-agent Rà soát nhất quán",
         "notes": notes,
         "word_count": draft_word_count,
         "review_warn_threshold": warn_threshold,
-        "reviewed_against": {"summary_available": bool(summary_text), "story_bible_available": bible is not None},
+        "reviewed_against": {"summary_available": bool(summary_text), "story_bible_available": bible is not None,
+                              "completed_beats_available": isinstance(completed_beats, list) and bool(completed_beats),
+                              "previous_chapter_hook_available": bool(str(previous_chapter_hook or "").strip())},
+        "review_prompt": review_prompt,
+        "verdict": "FAIL" if any(note["category"] in {"continuity_fail", "ending_alignment", "locked_pronoun", "timeline_reversal", "locked_prop"} for note in notes) else "PASS",
+        "rewrite_required": any(note["category"] in {"continuity_fail", "ending_alignment", "locked_pronoun", "timeline_reversal", "locked_prop"} for note in notes),
         "cues": cues,
         "guidance": " ".join(cues),
     }
@@ -891,7 +1048,9 @@ def build_creative_guidance(brief: Any, *, outline_enabled: bool = True, context
                             chapter_count: Any = None, total_chapters: Any = None,
                             arc_chapter_index: Any = None, arc_total_chapters: Any = None,
                             arc_mode: Any = None, active_arc: Any = None, resolved_arcs: Any = None,
-                            planned_beats: Any = None, delivered_beats: Any = None) -> dict[str, Any]:
+                            planned_beats: Any = None, delivered_beats: Any = None,
+                            ending: Any = "", completed_beats: Any = None,
+                            previous_chapter_hook: Any = "") -> dict[str, Any]:
     """Run enabled pure helpers in pipeline order; never persist or call a model."""
     agents: list[dict[str, Any]] = []
     if outline_enabled:
@@ -910,7 +1069,11 @@ def build_creative_guidance(brief: Any, *, outline_enabled: bool = True, context
         review_text = draft if draft is not None else brief
         agents.append(analyze_consistency_review(review_text, summary=summary, story_bible=story_bible,
                                                  genre_profile=genre_profile, planned_beats=planned_beats,
-                                                 delivered_beats=delivered_beats, resolved_arcs=resolved_arcs))
+                                                 delivered_beats=delivered_beats, resolved_arcs=resolved_arcs,
+                                                 ending=ending, chapter_index=chapter_index,
+                                                 total_chapters=total_chapters,
+                                                 completed_beats=completed_beats,
+                                                 previous_chapter_hook=previous_chapter_hook))
     if summary_enabled:
         summary_source = draft if draft is not None else brief
         agents.append(analyze_summary(summary_source, scene=scene, active_arc=active_arc,

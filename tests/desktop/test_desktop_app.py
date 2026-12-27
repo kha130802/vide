@@ -548,6 +548,86 @@ def test_anthropic_messages_expansion_api_error_is_reported_not_as_short_chapter
     assert calls["count"] == 2
 
 
+def test_project_idea_persists_per_project_and_is_optional_in_step_one_prompt(monkeypatch, tmp_path):
+    from src.backend import audio_generation_service
+
+    projects_root = tmp_path / "projects"
+    first_path = projects_root / "idea-one" / "chapters.json"
+    second_path = projects_root / "idea-two" / "chapters.json"
+    first = DesktopAppController(draft_path=first_path, audio_preferences_path=tmp_path / "audio.json")
+    second = DesktopAppController(draft_path=second_path, audio_preferences_path=tmp_path / "audio.json")
+    idea = "Hai nhân vật gặp nhau qua sự cố mất điện ở bệnh viện."
+    assert first.save_project_idea(idea) == idea
+    first_reopened = DesktopAppController(draft_path=first_path, audio_preferences_path=tmp_path / "audio.json")
+    second_reopened = DesktopAppController(draft_path=second_path, audio_preferences_path=tmp_path / "audio.json")
+    assert first_reopened.project_idea == idea
+    assert second_reopened.project_idea == ""
+
+    prompts = []
+    chapter = " ".join(f"word{index}" for index in range(1501))
+    def fake_llm_call(_endpoint, payload, _token):
+        prompts.append(payload["messages"][1]["content"])
+        return {"choices": [{"message": {"content": chapter}}]}
+    config = {
+        "provider": {"vendor": "custom_gateway", "llm_protocol": "openai_chat_completions",
+                     "base_url": "https://gateway.example/v1", "auth": {"secret_ref": "env:UNIT_TEST"}},
+        "model": "unit-test-model",
+    }
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "mock-secret")
+    for project_idea in (first_reopened.project_idea, second_reopened.project_idea):
+        audio_generation_service.generate_audio_preview(
+            config, {"_step": "script", "project_idea": project_idea},
+            llm_call=fake_llm_call, tts_config={"mode": "gtts"}, output_dir=tmp_path,
+        )
+    assert "Ý tưởng khởi đầu" in prompts[0]
+    assert idea in prompts[0]
+    assert "Ý tưởng khởi đầu" not in prompts[1]
+
+
+def test_narrative_style_replaces_only_step_one_instruction_and_persists_per_project(monkeypatch, tmp_path):
+    from src.backend import audio_generation_service
+
+    draft_path = tmp_path / "projects" / "narrative-project" / "chapters.json"
+    prefs_path = tmp_path / "audio.json"
+    controller = DesktopAppController(draft_path=draft_path, audio_preferences_path=prefs_path)
+    assert controller.save_narrative_style("first_person_healing") == "first_person_healing"
+    reopened = DesktopAppController(draft_path=draft_path, audio_preferences_path=prefs_path)
+    assert reopened.project_id == "narrative-project"
+    assert reopened.narrative_style == "first_person_healing"
+
+    prompts = []
+    chapter = " ".join(f"word{index}" for index in range(1501))
+
+    def fake_llm_call(_endpoint, payload, _token):
+        prompts.append(payload["messages"][1]["content"])
+        return {"choices": [{"message": {"content": chapter}}]}
+
+    config = {
+        "provider": {"vendor": "custom_gateway", "llm_protocol": "openai_chat_completions",
+                     "base_url": "https://gateway.example/v1", "auth": {"secret_ref": "env:UNIT_TEST"}},
+        "model": "unit-test-model",
+    }
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "mock-secret")
+    for style in ("third_person", reopened.narrative_style):
+        audio_generation_service.generate_audio_preview(
+            config, {"_step": "script", "narrative_style": style, "audio_mode": "multi"},
+            llm_call=fake_llm_call, tts_config={"mode": "gtts"}, output_dir=tmp_path,
+        )
+
+    default_prompt, first_person_prompt = prompts
+    assert audio_generation_service.NARRATIVE_STYLE_DEFAULT_INSTRUCTION in default_prompt
+    assert audio_generation_service.NARRATIVE_STYLE_FIRST_PERSON_INSTRUCTION not in default_prompt
+    assert audio_generation_service.NARRATIVE_STYLE_FIRST_PERSON_INSTRUCTION in first_person_prompt
+    assert audio_generation_service.NARRATIVE_STYLE_DEFAULT_INSTRUCTION not in first_person_prompt
+    assert "xưng ‘tôi’ tự nhiên" in first_person_prompt
+    assert "Thể loại chính, Nhánh phụ và Mô tả ngắn" in first_person_prompt
+    assert "dùng hài nhẹ, tự trào vừa phải" not in first_person_prompt
+    assert "Good Ending ở chương cuối" in first_person_prompt
+    assert "không chèn twist/cliffhanger mới" in first_person_prompt
+    assert "Mỗi dòng/đoạn mở đầu bằng [narrator], [nam] hoặc [hanh]" in default_prompt
+    assert "Mỗi dòng/đoạn mở đầu bằng [narrator], [nam] hoặc [hanh]" in first_person_prompt
+
+
 def test_gemini_and_gateway_generation_use_normalized_endpoint_urls(monkeypatch, tmp_path):
     from src.backend import audio_generation_service
     monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "in-memory-test")
@@ -1099,6 +1179,31 @@ def test_script_chapters_persist_and_render_without_deleting_prior_audio(tmp_pat
     assert all(Path(chapter["audio_path"]).is_file() for chapter in reopened.chapters)
 
 
+def test_chapter_one_and_ten_persist_independently_by_integer_number(tmp_path):
+    draft = tmp_path / "ten-chapters.json"
+    controller = DesktopAppController(draft_path=draft, audio_preferences_path=tmp_path / "audio.json")
+    controller.chapter_count = 10
+
+    controller.select_chapter(1)
+    controller.generated_script_text = "Nội dung riêng của chương một."
+    controller._persist_script_draft()
+    controller.select_chapter(10)
+    controller.generated_script_text = "Nội dung riêng của chương mười."
+    controller._persist_script_draft()
+
+    reopened = DesktopAppController(draft_path=draft, audio_preferences_path=tmp_path / "audio.json")
+    assert reopened.select_chapter(1)["script_text"] == "Nội dung riêng của chương một."
+    assert reopened.select_chapter(10)["script_text"] == "Nội dung riêng của chương mười."
+    persisted = json.loads(draft.read_text(encoding="utf-8"))
+    by_number = {int(chapter["chapter_index"]): chapter["script_text"]
+                 for chapter in persisted["chapters"]}
+    assert by_number == {
+        1: "Nội dung riêng của chương một.",
+        10: "Nội dung riêng của chương mười.",
+    }
+    assert all("Kịch bản đầu" not in text for text in by_number.values())
+
+
 def test_chapter_selector_uses_configured_count_and_reports_voice_status(tmp_path):
     controller = DesktopAppController(draft_path=tmp_path / "chapters.json",
                                      audio_preferences_path=tmp_path / "audio.json")
@@ -1275,6 +1380,36 @@ def test_sequential_chapter_render_resume_and_stop_after_current(tmp_path):
     assert not controller.chapters[2]["audio_path"]
 
 
+def test_render_batch_skips_rendered_chapter_and_runs_next(tmp_path):
+    controller = DesktopAppController(draft_path=tmp_path / "chapters.json",
+                                     audio_preferences_path=tmp_path / "audio.json")
+    controller.chapters = [
+        {"chapter_index": 1, "script_text": "Finished chapter one", "status": "rendered", "audio_path": "",
+         "generation_request": {"voice": "Nữ"}, "tts_config": {"mode": "gtts"}},
+        {"chapter_index": 2, "script_text": "Finished chapter two", "status": "draft", "audio_path": "",
+         "generation_request": {"voice": "Nữ"}, "tts_config": {"mode": "gtts"}},
+    ]
+    controller.selected_chapter_index = 0
+    controller.selected_chapter_number = 1
+    controller.generated_script_text = controller.chapters[0]["script_text"]
+    controller.last_generation_request = {"voice": "Nữ"}
+    controller._generation_config = lambda: ({"provider": {}, "model": "unit"}, None)
+    rendered = []
+
+    def render(_config, request, *, tts_config=None, output_dir=None):
+        number = request["chapter_index"]
+        rendered.append(number)
+        target = tmp_path / f"chapter-{number}.mp3"
+        target.write_bytes(b"valid audio")
+        return {"ok": True, "audio_path": str(target)}
+
+    result = controller.render_chapters([1, 2], service=render, skip_rendered=True)
+
+    assert rendered == [2]
+    assert result["skipped"] == [1]
+    assert [item["chapter_index"] for item in result["chapters"]] == [2]
+
+
 def test_chapter_batch_stops_before_any_request_when_cancelled(tmp_path):
     controller = DesktopAppController(draft_path=tmp_path / "chapters.json",
                                      audio_preferences_path=tmp_path / "audio.json")
@@ -1297,16 +1432,239 @@ def test_audio_mode_switch_persists_without_changing_draft_text(tmp_path):
     controller.generated_script_text = "[nam] Preserve this draft."
     controller.last_generation_request = {"marker": "draft"}
     controller._persist_script_draft()
-    before = (tmp_path / "chapters.json").read_bytes()
-
     controller.save_audio_preferences(audio_role_mode="single")
-    assert (tmp_path / "chapters.json").read_bytes() == before
+    saved = json.loads((tmp_path / "chapters.json").read_text(encoding="utf-8"))
+    assert saved["audio_role_mode"] == "single"
     reopened = DesktopAppController(audio_preferences_path=prefs, draft_path=tmp_path / "chapters.json")
     assert reopened.audio_role_mode == "single"
     assert reopened.generated_script_text == "[nam] Preserve this draft."
     reopened.save_audio_preferences(audio_role_mode="multi")
     assert reopened.generated_script_text == "[nam] Preserve this draft."
     assert DesktopAppController(audio_preferences_path=prefs, draft_path=tmp_path / "chapters.json").audio_role_mode == "multi"
+
+
+def test_project_settings_persist_and_reload_all_five_values(tmp_path):
+    draft_path = tmp_path / "projects" / "settings-project" / "chapters.json"
+    prefs_path = tmp_path / "audio.json"
+    controller = DesktopAppController(draft_path=draft_path, audio_preferences_path=prefs_path)
+    controller.save_project_setting("main_character", "Nữ")
+    controller.save_project_setting("ending", "Bad Ending")
+    controller.save_project_setting("chapter_count", 24)
+    controller.save_narrative_style("first_person_healing")
+    controller.save_audio_preferences(audio_role_mode="single")
+
+    saved = json.loads(draft_path.read_text(encoding="utf-8"))
+    assert {key: saved[key] for key in (
+        "main_character", "ending", "chapter_count", "narrative_style", "audio_role_mode"
+    )} == {
+        "main_character": "Nữ",
+        "ending": "Bad Ending",
+        "chapter_count": 24,
+        "narrative_style": "first_person_healing",
+        "audio_role_mode": "single",
+    }
+    reopened = DesktopAppController(draft_path=draft_path, audio_preferences_path=prefs_path)
+    assert (reopened.main_character, reopened.ending, reopened.chapter_count,
+            reopened.narrative_style, reopened.audio_role_mode) == (
+        "Nữ", "Bad Ending", 24, "first_person_healing", "single"
+    )
+
+
+def test_first_generation_replaces_new_project_chapter_one_placeholder(tmp_path, monkeypatch):
+    from src.frontend import app as frontend_module
+
+    monkeypatch.setattr(frontend_module, "get_writable_data_dir", lambda: tmp_path / "data")
+    controller = DesktopAppController(
+        draft_path=tmp_path / "chapters.json",
+        audio_preferences_path=tmp_path / "audio.json",
+    )
+    controller.create_new_project("new-story")
+    assert controller.chapters == []
+    assert controller.generated_script_text == ""
+    first_item = controller.chapter_selector_items(2)[0]
+    assert first_item["status"] == "Chưa tạo"
+    assert first_item["chapter"].get("script_text", "") == ""
+
+    # A stale legacy draft can still contain the old display-only placeholder;
+    # opening another new project must never import that project's content.
+    controller._projects_root.mkdir(parents=True, exist_ok=True)
+    legacy = controller._projects_root / "legacy-placeholder" / "chapters.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps({
+        "project_id": "legacy-placeholder",
+        "chapters": [{"chapter_index": 1, "script_text": "kịch bản mới"}],
+        "script_text": "kịch bản mới",
+    }), encoding="utf-8")
+    controller.create_new_project("new-story-clean")
+    assert controller.chapters == []
+    assert controller.generated_script_text == ""
+    assert controller.chapter_selector_items(2)[0]["status"] == "Chưa tạo"
+    reopened = controller
+
+    reopened.genres = ["Trinh thám"]
+    reopened.main_genre = "Trinh thám"
+    reopened.official_configured = True
+    reopened.model_type = "official"
+    reopened._generation_config = lambda: ({"provider": {"vendor": "anthropic"}, "model": "unit"}, None)
+    calls = []
+
+    def fake_generator(_config, request, *, tts_config=None, stage_callback=None, output_dir=None):
+        calls.append(request)
+        return {"ok": True, "script_text": "Nội dung thật của chương một."}
+
+    result = reopened.run_script_step(chapter_count=2, service=fake_generator)
+
+    assert result["script_text"] == "Nội dung thật của chương một."
+    assert calls[0]["chapter_index"] == 1
+    assert reopened.selected_chapter_index == 0
+    assert reopened.selected_chapter_number == 1
+    assert len(reopened.chapters) == 1
+    assert reopened.chapters[0]["chapter_index"] == 1
+    assert reopened.chapters[0]["script_text"] == "Nội dung thật của chương một."
+    assert reopened.generated_script_text == "Nội dung thật của chương một."  # UI draft source
+    assert reopened.chapter_selector_items(2)[0]["status"] == "Đã tạo"
+    assert "kịch bản mới" not in reopened.chapters[0]["script_text"].casefold()
+    persisted = json.loads(reopened.draft_path.read_text(encoding="utf-8"))
+    assert [(item["chapter_index"], item["script_text"]) for item in persisted["chapters"]] == [
+        (1, "Nội dung thật của chương một.")
+    ]
+
+
+def test_single_script_run_force_rewrites_only_selected_chapter(tmp_path):
+    controller = DesktopAppController(
+        draft_path=tmp_path / "chapters.json",
+        audio_preferences_path=tmp_path / "audio.json",
+    )
+    controller.chapters = [
+        {"chapter_index": 1, "script_text": "Keep chapter one", "audio_path": "one.mp3", "marker": "keep-one"},
+        {"chapter_index": 2, "script_text": "Old chapter two", "audio_path": "two.mp3"},
+        {"chapter_index": 3, "script_text": "Keep chapter three", "audio_path": "three.mp3", "marker": "keep-three"},
+    ]
+    controller.genres = ["Trinh thám"]
+    controller.main_genre = "Trinh thám"
+    controller.official_configured = True
+    controller.model_type = "official"
+    controller._generation_config = lambda: ({"provider": {"vendor": "anthropic"}, "model": "unit"}, None)
+    controller.select_chapter(2)
+    calls = []
+
+    def fake_generator(_config, request, *, tts_config=None, stage_callback=None, output_dir=None):
+        calls.append(request["chapter_index"])
+        return {"ok": True, "script_text": "Fresh chapter two"}
+
+    controller.run_script_step(chapter_count=3, service=fake_generator)
+    saved = json.loads(controller.draft_path.read_text(encoding="utf-8"))
+    by_number = {item["chapter_index"]: item for item in saved["chapters"]}
+    assert calls == [2]
+    assert by_number[1]["script_text"] == "Keep chapter one"
+    assert by_number[1]["marker"] == "keep-one"
+    assert by_number[2]["script_text"] == "Fresh chapter two"
+    assert by_number[2]["audio_path"] == ""
+    assert by_number[3]["script_text"] == "Keep chapter three"
+    assert by_number[3]["marker"] == "keep-three"
+
+
+def test_script_batch_persists_and_updates_ui_after_each_chapter(tmp_path):
+    import threading
+    from src.frontend.app import VideDesktopApp
+
+    class FakeWidget:
+        def __init__(self, done=None):
+            self.value = None
+            self.done = done
+
+        def configure(self, **kwargs):
+            self.value = kwargs
+            text = str(kwargs.get("text", ""))
+            if self.done is not None and text.startswith("Hoàn tất tạo kịch bản"):
+                self.done.set()
+
+        def set(self, value):
+            self.value = value
+
+        def pack(self, **_kwargs):
+            pass
+
+    class FakeRoot:
+        def after(self, _delay, callback):
+            callback()
+            return "after-id"
+
+    controller = DesktopAppController(
+        draft_path=tmp_path / "chapters.json",
+        audio_preferences_path=tmp_path / "audio.json",
+    )
+    controller.genres = ["Trinh thám"]
+    controller.main_genre = "Trinh thám"
+    controller.official_configured = True
+    controller.model_type = "official"
+    controller._generation_config = lambda: ({"provider": {"vendor": "anthropic"}, "model": "unit"}, None)
+    generated = []
+
+    def fake_generator(_config, request, *, tts_config=None, stage_callback=None, output_dir=None):
+        chapter_number = request["chapter_index"]
+        generated.append(chapter_number)
+        return {"ok": True, "script_text": f"Draft for chapter {chapter_number}"}
+
+    controller.generation_service = fake_generator
+    app = VideDesktopApp.__new__(VideDesktopApp)
+    done = threading.Event()
+    app.root = FakeRoot()
+    app.controller = controller
+    app.theme_mode = "dark"
+    app._flush_project_idea = lambda: None
+    app._configured_chapter_count = lambda: 3
+    app._refresh_chapter_selector = lambda: None
+    app._reset_stop_ui = lambda *_args, **_kwargs: None
+    app._log = lambda level, message: logs.append((level, message))
+    app.character = type("Value", (), {"get": lambda self: "Nam"})()
+    app.ending = type("Value", (), {"get": lambda self: "Good Ending"})()
+    app.voice = type("Value", (), {"get": lambda self: "Nữ"})()
+    app.resume_script_var = type("Value", (), {"get": lambda self: False})()
+    app.chapter_selector_var = FakeWidget()
+    app.chapter_selector = FakeWidget()
+    app.batch_progress_frame = FakeWidget()
+    app.batch_progress_bar = FakeWidget()
+    app.batch_status_label = FakeWidget(done)
+    app.stop_batch_button = FakeWidget()
+    app.run_test_button = FakeWidget()
+    app.generate_all_scripts_button = FakeWidget()
+    app.script_draft_button = FakeWidget()
+    app.render_selected_button = FakeWidget()
+    app.config_test_status = FakeWidget()
+    logs = []
+    observed = []
+
+    # Observe each UI update via the progress log emitted inside completed_on_ui.
+    original_log = app._log
+
+    def log_and_observe(level, message):
+        original_log(level, message)
+        if message.startswith("Tạo kịch bản Chương"):
+            number = int(message.split("Chương ", 1)[1].split(" ·", 1)[0])
+            item = {"chapter_index": number}
+            saved = json.loads(controller.draft_path.read_text(encoding="utf-8"))
+            saved_by_number = {chapter["chapter_index"]: chapter["script_text"] for chapter in saved["chapters"]}
+            assert saved_by_number[number] == f"Draft for chapter {number}"
+            assert generated == list(range(1, number + 1))
+            assert app.chapter_selector_var.value == f"Chương {number} · Đã tạo"
+            assert controller.generated_script_text == f"Draft for chapter {number}"
+            observed.append((number, app.chapter_selector_var.value, item))
+
+    app._log = log_and_observe
+    result = app._generate_all_scripts()
+    assert result == {"ok": True, "mode": "async_started"}
+    assert done.wait(5), "background script batch did not finish"
+    assert generated == [1, 2, 3]
+    assert [number for number, _label, _item in observed] == [1, 2, 3]
+    saved = json.loads(controller.draft_path.read_text(encoding="utf-8"))
+    assert [chapter["script_text"] for chapter in saved["chapters"]] == [
+        "Draft for chapter 1", "Draft for chapter 2", "Draft for chapter 3"]
+
+
+def test_placeholder_with_stale_audio_does_not_consume_first_generation_slot():
+    placeholder = {"chapter_index": 1, "script_text": "", "audio_path": "old.mp3"}
+    assert not DesktopAppController._chapter_has_generated_content(placeholder)
 
 
 def test_generator_calls_injected_real_pipeline_and_reports_failure(tmp_path):

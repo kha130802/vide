@@ -14,6 +14,8 @@ from src.backend.creative_support_service import (
     PACING_LABELS,
     PACING_MODES,
     PACING_MODES_RULES,
+    CONTINUITY_REVIEW_CHECKLIST,
+    build_continuity_review_prompt,
     VOICE_SAMPLE_NOTE,
     analyze_consistency_review,
     analyze_outline_pacing,
@@ -157,6 +159,18 @@ def test_craft_rules_action_repetition_and_physical_contradiction_review():
     assert "không tách thành sơ yếu lý lịch" in CRAFT_RULES
     assert "ghi sổ, chụp ảnh, đo thước" in CRAFT_RULES
     assert "cảm giác không gian/cơ thể" in CRAFT_RULES
+    assert "không để 2 câu liên tiếp mở đầu bằng ‘Tôi’" in CRAFT_RULES or "ngôi thứ nhất" in CRAFT_RULES
+    assert "hạn chế độc thoại tự biện luận" in CRAFT_RULES
+    assert "câu cụt cùng nhịp" in CRAFT_RULES
+    assert any("góp ý văn phong" in item.casefold() and "WARN" in item for item in CONTINUITY_REVIEW_CHECKLIST)
+    assert any("siêu nhiên/bí ẩn" in item and "FAIL" in item for item in CONTINUITY_REVIEW_CHECKLIST)
+    review_prompt = build_continuity_review_prompt(
+        story_bible={}, completed_beats=[], previous_chapter_hook="hook", draft="draft",
+        chapter_index=2, total_chapters=3,
+    )
+    assert "siêu nhiên/bí ẩn có chủ ý" in review_prompt
+    assert "nhắc lại/đối chiếu manh mối" in review_prompt
+    assert "Góp ý mềm" in review_prompt and "warnings" in review_prompt
 
     repeated = (
         "Lan đứng lên bước quanh bàn làm việc rồi hỏi người bảo vệ. "
@@ -294,20 +308,124 @@ def test_pipeline_and_audio_prompt_inject_turn2_rules(monkeypatch, tmp_path):
     assert "episodic_arcs" in prompt
 
 
+def test_three_chapter_prompt_assigns_distinct_roles_to_chapters_one_and_two(monkeypatch, tmp_path):
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "mock-token")
+    prompts = []
+
+    def fake_request(_url, payload, _token, **_kwargs):
+        prompt = payload["messages"][1]["content"]
+        prompts.append(prompt)
+        content = '{"verdict":"PASS","failures":[],"rewrite_instruction":""}' if prompt.startswith("SUB-AGENT") else _words(1501, "role")
+        return {"choices": [{"message": {"content": content}}]}
+
+    monkeypatch.setattr(audio_generation_service, "_request_json", fake_request)
+    for chapter_index in (1, 2):
+        audio_generation_service.generate_audio_preview(
+            {"provider": {"vendor": "openai", "base_url": "https://api.example/v1",
+                          "auth": {"secret_ref": "env:MOCK"}}, "model": "mock"},
+            {"_step": "script", "chapter_index": chapter_index, "total_chapters": 3,
+             "ending": "Bad Ending", "story_bible": {"locked_from_chapter_1": {"chapter_index": 1, "script_text": "Ch1"}},
+             "completed_beats": [{"chapter_index": 1, "beats": ["Mở đầu"]}],
+             "previous_chapter_hook": "Hook trước đó."},
+            tts_config={"mode": "gtts"},
+        )
+    assert "CHƯƠNG 1: khởi đầu và thông báo" in prompts[0]
+    chapter_two_prompt = next(prompt for prompt in prompts if "Viết hoàn chỉnh CHƯƠNG 2" in prompt)
+    assert "CHƯƠNG 2: bước ngoặt và rời đi" in chapter_two_prompt
+    assert "Câu mở đầu Chương 2 phải nối trực tiếp" in chapter_two_prompt
+
+
+def test_continuity_fail_rewrites_once_with_verbatim_failures_then_passes(monkeypatch, tmp_path):
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "mock-token")
+    prompts = []
+    review_count = 0
+
+    def fake_request(_url, payload, _token, **_kwargs):
+        nonlocal review_count
+        prompt = payload["messages"][1]["content"]
+        prompts.append(prompt)
+        if prompt.startswith("SUB-AGENT RÀ SOÁT NỐI CHƯƠNG"):
+            review_count += 1
+            if review_count < 2:
+                return {"choices": [{"message": {"content": (
+                    '{"verdict":"FAIL","failures":["Lỗi nguyên văn: cảnh cũ bị kể lại"],'
+                    '"rewrite_instruction":"Bắt đầu ngay sau hook Chương 1."}'
+                )}}]}
+            return {"choices": [{"message": {"content": '{"verdict":"PASS","failures":[],"rewrite_instruction":""}'}}]}
+        return {"choices": [{"message": {"content": _words(1501, "draft")}}]}
+
+    monkeypatch.setattr(audio_generation_service, "_request_json", fake_request)
+    result = audio_generation_service.generate_audio_preview(
+        {"provider": {"vendor": "openai", "base_url": "https://api.example/v1",
+                       "auth": {"secret_ref": "env:MOCK"}}, "model": "mock"},
+        {"_step": "script", "chapter_index": 2, "total_chapters": 3,
+         "story_bible": {"locked_from_chapter_1": {"chapter_index": 1}},
+         "completed_beats": [{"chapter_index": 1, "beats": ["Đã kết thúc"]}],
+         "previous_chapter_hook": "Hook Chương 1."},
+        tts_config={"mode": "gtts"}, output_dir=tmp_path,
+    )
+
+    rewrites = [prompt for prompt in prompts if prompt.startswith("SUB-AGENT RÀ SOÁT KẾT LUẬN FAIL")]
+    assert len(rewrites) == 1
+    assert all("Lỗi nguyên văn: cảnh cũ bị kể lại" in prompt for prompt in rewrites)
+    assert all("Bắt đầu ngay sau hook Chương 1." in prompt for prompt in rewrites)
+    assert result["ok"] is True
+
+
+def test_continuity_failure_keeps_reason_and_rejected_draft(monkeypatch, tmp_path):
+    import pytest
+
+    monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "mock-token")
+    monkeypatch.setattr(audio_generation_service, "get_writable_data_dir", lambda: tmp_path)
+    review_count = 0
+
+    def fake_request(_url, payload, _token, **_kwargs):
+        nonlocal review_count
+        prompt = payload["messages"][1]["content"]
+        if prompt.startswith("SUB-AGENT RÀ SOÁT NỐI CHƯƠNG"):
+            review_count += 1
+            return {"choices": [{"message": {"content": (
+                '{"verdict":"FAIL","failures":["Lý do FAIL dễ hiểu"],'
+                '"rewrite_instruction":"Không mở lại cảnh đã khép."}'
+            )}}]}
+        return {"choices": [{"message": {"content": _words(1501, "draft")}}]}
+
+    monkeypatch.setattr(audio_generation_service, "_request_json", fake_request)
+    with pytest.raises(RuntimeError, match="Lý do FAIL dễ hiểu") as error:
+        audio_generation_service.generate_audio_preview(
+            {"provider": {"vendor": "openai", "base_url": "https://api.example/v1",
+                           "auth": {"secret_ref": "env:MOCK"}}, "model": "mock"},
+            {"_step": "script", "chapter_index": 2, "total_chapters": 3,
+             "story_bible": {"locked_from_chapter_1": {"chapter_index": 1}},
+             "completed_beats": [{"chapter_index": 1, "beats": ["Đã kết thúc"]}],
+             "previous_chapter_hook": "Hook Chương 1."},
+            tts_config={"mode": "gtts"}, output_dir=tmp_path,
+        )
+    assert review_count == 2
+    assert "Không mở lại cảnh đã khép." in str(error.value)
+    rejected = list((tmp_path / "debug" / "rejected_chapters").glob("rejected_chapter_2_*.txt"))
+    assert len(rejected) == 1
+    assert len(rejected[0].read_text(encoding="utf-8").split()) >= 1501
+
+
 def test_good_ending_final_chapter_prompt_forbids_new_twists_and_cliffhangers(monkeypatch, tmp_path):
     monkeypatch.setattr(audio_generation_service, "resolve_secret_ref", lambda _ref: "mock-token")
     prompts = []
 
     def fake_request(_url, payload, _token, **_kwargs):
         prompts.append(payload["messages"][1]["content"])
-        return {"choices": [{"message": {"content": _words(1501, "good")}}]}
+        response = _words(1501, "good") if len(prompts) == 1 else '{"verdict":"PASS","failures":[],"rewrite_instruction":""}'
+        return {"choices": [{"message": {"content": response}}]}
 
     monkeypatch.setattr(audio_generation_service, "_request_json", fake_request)
     audio_generation_service.generate_audio_preview(
         {"provider": {"vendor": "openai", "base_url": "https://api.example/v1",
                        "auth": {"secret_ref": "env:MOCK"}}, "model": "mock"},
         {"_step": "script", "ending": "Good Ending", "chapter_index": 8,
-         "total_chapters": 8, "outline_pacing": {"cliffhanger": "end on a new mystery"}},
+         "total_chapters": 8, "outline_pacing": {"cliffhanger": "end on a new mystery"},
+         "story_bible": {"locked_from_chapter_1": {"chapter_index": 1, "script_text": "Canon."}},
+         "completed_beats": [{"chapter_index": index, "completed_chapter_text": "Canon."} for index in range(1, 8)],
+         "previous_chapter_hook": "The previous chapter ended here."},
         tts_config={"mode": "gtts"}, output_dir=tmp_path)
     prompt = prompts[0]
     assert "KẾT THÚC GOOD ENDING — ĐÂY LÀ CHƯƠNG CUỐI" in prompt

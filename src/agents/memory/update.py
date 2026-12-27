@@ -59,6 +59,9 @@ def update_story_bible(
     character_updates: list[Mapping[str, Any]] | None = None,
     world_law_updates: list[str] | None = None,
     continuity_updates: list[str] | None = None,
+    timeline_update: Mapping[str, Any] | None = None,
+    locked_prop_updates: list[Mapping[str, Any]] | None = None,
+    hook_updates: Mapping[str, list[Any]] | None = None,
     updated_at: str | None = None,
     path: str | None = None,
 ) -> dict[str, Any]:
@@ -105,6 +108,9 @@ def update_story_bible(
         summaries.append(replacement)
 
     _upsert_characters(candidate["characters"], character_updates or [], chapter_index)
+    _upsert_timeline(candidate, timeline_update, chapter_index)
+    _upsert_locked_props(candidate, locked_prop_updates or [])
+    _upsert_hooks(candidate, hook_updates or {})
     _append_unique(candidate["world_laws"], world_law_updates or [])
     _append_unique(candidate["continuity_notes"], continuity_updates or [])
     _validate_bible_shape(candidate)
@@ -134,29 +140,103 @@ def _upsert_characters(
         if character_id not in by_id:
             character = {
                 "character_id": character_id,
-                "name": str(incoming.get("name", character_id)),
+                "name": str(incoming.get("name", incoming.get("name_or_role", character_id))),
                 "appearance": str(incoming.get("appearance", "")),
                 "outfit": str(incoming.get("outfit", "")),
                 "personality": str(incoming.get("personality", "")),
                 "appearance_lock_prompt": str(incoming.get("appearance_lock_prompt", "")),
                 "milestones": [],
             }
-            for optional in ("reference_asset_id", "seed"):
+            for optional in ("reference_asset_id", "seed", "gender", "pronouns", "status", "last_seen_chapter"):
                 if optional in incoming:
                     character[optional] = incoming[optional]
             existing.append(character)
             by_id[character_id] = character
         else:
             character = by_id[character_id]
-            for field in ("name", "appearance", "outfit", "personality", "appearance_lock_prompt", "reference_asset_id", "seed"):
+            for field in ("name", "name_or_role", "appearance", "outfit", "personality", "appearance_lock_prompt", "reference_asset_id", "seed", "gender", "pronouns", "status", "last_seen_chapter"):
                 if field in incoming:
-                    character[field] = incoming[field]
+                    target_field = "name" if field == "name_or_role" else field
+                    character[target_field] = incoming[field]
         milestones = character.setdefault("milestones", [])
         for milestone in incoming.get("milestones", []):
             _append_milestone(milestones, milestone)
         note = incoming.get("milestone_note")
         if note is not None:
             _append_milestone(milestones, {"chapter_index": chapter_index, "note": note})
+
+
+def build_hard_facts(story_bible: Mapping[str, Any], *, recent_chapters: int = 3) -> dict[str, Any]:
+    """Return compact locked canon plus summaries from the latest chapters."""
+    summaries = story_bible.get("plot_summaries", [])
+    recent = sorted(
+        (item for item in summaries if isinstance(item, Mapping)),
+        key=lambda item: int(item.get("chapter_index", 0) or 0),
+    )[-max(1, min(3, recent_chapters)):]
+    hooks = story_bible.get("hooks", {})
+    return {
+        "characters": [
+            {key: item[key] for key in ("name", "name_or_role", "gender", "pronouns", "status") if key in item}
+            for item in story_bible.get("characters", []) if isinstance(item, Mapping)
+        ] if isinstance(story_bible.get("characters", []), list) else [],
+        "last_timestamp": story_bible.get("last_timestamp", ""),
+        "locked_props": story_bible.get("locked_props", []),
+        "hooks": {"unresolved": hooks.get("unresolved", [])} if isinstance(hooks, Mapping) else {"unresolved": []},
+        "recent_summaries": recent,
+    }
+
+
+def _upsert_timeline(candidate: dict[str, Any], update: Mapping[str, Any] | None, chapter_index: int) -> None:
+    timeline = candidate.setdefault("timeline", [])
+    if not isinstance(timeline, list):
+        raise MemoryUpdateError("timeline must be a list")
+    if update is None:
+        return
+    if not isinstance(update, Mapping):
+        raise MemoryUpdateError("timeline_update must be an object")
+    entry = {"chapter_index": chapter_index}
+    for key in ("time_of_day", "timestamp_label"):
+        if key in update and update[key] is not None:
+            if not isinstance(update[key], str):
+                raise MemoryUpdateError(f"{key} must be text")
+            entry[key] = update[key]
+    timeline[:] = [item for item in timeline if not isinstance(item, Mapping) or item.get("chapter_index") != chapter_index]
+    timeline.append(entry)
+    candidate["last_timestamp"] = update.get("timestamp_label", candidate.get("last_timestamp", ""))
+
+
+def _upsert_locked_props(candidate: dict[str, Any], updates: list[Mapping[str, Any]]) -> None:
+    props = candidate.setdefault("locked_props", [])
+    if not isinstance(props, list):
+        raise MemoryUpdateError("locked_props must be a list")
+    by_name = {str(item.get("name", "")).casefold(): item for item in props if isinstance(item, dict)}
+    for incoming in updates:
+        if not isinstance(incoming, Mapping) or not isinstance(incoming.get("name"), str) or not incoming["name"].strip():
+            raise MemoryUpdateError("locked prop requires a name")
+        key = incoming["name"].casefold()
+        target = by_name.get(key)
+        if target is None:
+            target = {"name": incoming["name"], "details": "", "state": "", "location": ""}
+            props.append(target)
+            by_name[key] = target
+        for field in ("details", "state", "location"):
+            if field in incoming and incoming[field] is not None:
+                target[field] = incoming[field]
+
+
+def _upsert_hooks(candidate: dict[str, Any], updates: Mapping[str, list[Any]]) -> None:
+    hooks = candidate.setdefault("hooks", {"unresolved": [], "resolved": []})
+    if not isinstance(hooks, dict):
+        raise MemoryUpdateError("hooks must be an object")
+    hooks.setdefault("unresolved", [])
+    hooks.setdefault("resolved", [])
+    for key in ("unresolved", "resolved"):
+        incoming = updates.get(key, [])
+        if not isinstance(incoming, list):
+            raise MemoryUpdateError(f"hooks.{key} must be a list")
+        _append_unique(hooks[key], incoming)
+    resolved = {str(item) for item in hooks["resolved"]}
+    hooks["unresolved"][:] = [item for item in hooks["unresolved"] if str(item) not in resolved]
 
 
 def _append_milestone(milestones: list[dict[str, Any]], milestone: Mapping[str, Any]) -> None:

@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 
 from src.agents.memory.atomic_bible import atomic_write_story_bible
-from src.agents.memory.update import MemoryUpdateError, update_story_bible
+from src.agents.memory.update import MemoryUpdateError, build_hard_facts, update_story_bible
+from src.backend.creative_support_service import analyze_consistency_review
+from src.backend.audio_generation_service import _parse_memory_updates
 
 
 def bible():
@@ -123,6 +125,70 @@ def test_invalid_milestone_is_rejected_without_mutating_original():
             character_updates=[{"character_id": "hero", "milestones": [{"chapter_index": 0, "note": "bad"}]}],
         )
     assert json.dumps(story, sort_keys=True) == before
+
+
+def test_legacy_bible_without_new_fields_upgrades_compatibly_and_preserves_locked_facts():
+    story = bible()
+    story["characters"][0].update({"gender": "female", "pronouns": "cô"})
+    story["locked_props"] = [{"name": "thẻ", "details": "mã 08431", "state": "nguyên", "location": "túi"}]
+    update_story_bible(
+        story, complete_chapter(2), summary="Tiếp tục.",
+        character_updates=[{"character_id": "hero", "milestone_note": "đến ga"}],
+        locked_prop_updates=[{"name": "thẻ", "state": "ướt"}],
+        timeline_update={"time_of_day": "sáng", "timestamp_label": "08 giờ 10"},
+    )
+    assert story["characters"][0]["gender"] == "female"
+    assert story["characters"][0]["pronouns"] == "cô"
+    assert story["locked_props"][0]["details"] == "mã 08431"
+    assert story["locked_props"][0]["state"] == "ướt"
+    assert story["last_timestamp"] == "08 giờ 10"
+    assert story["hooks"] == {"unresolved": [], "resolved": []}
+
+
+def test_hard_facts_are_compact_and_include_only_latest_three_summaries_and_open_hooks():
+    story = bible()
+    story["plot_summaries"] = [
+        {"chapter_index": index, "summary": f"chương {index}"} for index in range(1, 6)
+    ]
+    story["hooks"] = {"unresolved": ["cánh cửa"], "resolved": ["bản đồ"]}
+    facts = build_hard_facts(story)
+    assert [item["chapter_index"] for item in facts["recent_summaries"]] == [3, 4, 5]
+    assert facts["hooks"] == {"unresolved": ["cánh cửa"]}
+
+
+def test_locked_fact_checks_catch_clear_pronoun_timeline_and_prop_mismatches():
+    story = bible()
+    story["characters"][0].update({"name": "điều phối viên", "gender": "female", "pronouns": "cô"})
+    story["last_timestamp"] = "sáng, 08 giờ 10"
+    story["locked_props"] = [{"name": "thẻ", "details": "mã 08431"}]
+    draft = "Anh điều phối viên bước vào. Lúc 22 giờ 20, người đó cầm thẻ mã 91340."
+    result = analyze_consistency_review(draft, story_bible=story)
+    categories = {note["category"] for note in result["notes"]}
+    assert {"locked_pronoun", "timeline_reversal", "locked_prop"} <= categories
+    assert result["rewrite_required"] is True
+
+
+def test_supernatural_anomaly_is_not_a_locked_fact_failure():
+    story = bible()
+    story["last_timestamp"] = "22 giờ 20"
+    result = analyze_consistency_review("Cửa hé ra dù niêm phong còn nguyên.", story_bible=story)
+    assert result["verdict"] == "PASS"
+
+
+def test_subagent_pass_memory_updates_parse_and_missing_field_is_safe(caplog):
+    payload = {
+        "verdict": "PASS",
+        "memory_updates": {
+            "characters": [{"name_or_role": "điều phối viên", "gender": "female", "pronouns": "cô", "status": "alive", "last_seen_chapter": 2}],
+            "timeline": {"chapter_index": 2, "time_of_day": "đêm", "timestamp_label": "22 giờ 20"},
+            "locked_props": [{"name": "thẻ", "details": "mã 08431", "state": "ướt", "location": "túi"}],
+            "hooks": {"unresolved": ["ai gửi thư"], "resolved": ["tín hiệu radio"]},
+        },
+    }
+    extracted = _parse_memory_updates(json.dumps(payload, ensure_ascii=False), chapter_index=2)
+    assert extracted == payload["memory_updates"]
+    assert _parse_memory_updates('{"verdict":"PASS"}', chapter_index=2) is None
+    assert "omitted chapter memory_updates" in caplog.text
 
 
 def test_atomic_replace_failure_preserves_target_and_memory_update_is_transactional(monkeypatch):

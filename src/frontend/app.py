@@ -5,6 +5,7 @@ import logging
 import re
 import shutil
 import sys
+import time
 import uuid
 import threading
 from pathlib import Path
@@ -24,7 +25,7 @@ from src.backend import (
 from src.backend.api_config_service import (load_provider_ui_meta, official_llms, normalize_official_model_ids,
     save_api_provider, save_api_selection, get_llm_settings, save_llm_settings)
 from src.backend.account_service import account_key, load_accounts, save_accounts
-from src.backend.audio_generation_service import generate_audio_preview, generate_genre_profile
+from src.backend.audio_generation_service import generate_audio_preview, generate_genre_profile, effective_llm_timeouts
 from src.backend.creative_support_service import CREATIVE_AGENT_METADATA, analyze_consistency_review, build_creative_guidance
 from src.agents.writer.genres.profiles import merge_genre_profiles, resolve_genre_profile
 from src.backend.social_post_service import (PLATFORMS, build_post, post_preview, save_draft, transition_post,
@@ -81,6 +82,8 @@ class DesktopAppController:
         self.gateway_configured = False
         self.voice_gender = "Nữ"
         self.audio_role_mode = "multi"
+        self.narrative_style = "third_person"
+        self.project_idea = ""
         self.llm_effort = ""
         self.llm_connect_timeout = 20
         self.llm_read_timeout_override: int | None = None
@@ -238,6 +241,7 @@ class DesktopAppController:
             digest = hashlib.sha256(str(self.draft_path).encode("utf-8")).hexdigest()[:10]
             self.project_id = f"new_{digest}"
             self.draft_path = self._projects_root / self.project_id / "chapters.json"
+            self.project_idea = ""
             self._active_project_pointer.parent.mkdir(parents=True, exist_ok=True)
             self._active_project_pointer.write_text(
                 __import__("json").dumps({"project_id": self.project_id}), encoding="utf-8")
@@ -249,7 +253,10 @@ class DesktopAppController:
             self.last_generation_request = None
             self.last_tts_config = None
             self.voice_output_path = ""
+            self.narrative_style = "third_person"
             self._project_identity_mismatch = False
+        else:
+            self._load_project_narrative_style()
         self.generation_service = generate_audio_preview
         self.voice_player = None
         self.social_platform = PLATFORMS[0]
@@ -382,6 +389,63 @@ class DesktopAppController:
         except (OSError, ValueError, TypeError):
             pass
 
+    def _load_project_narrative_style(self):
+        import json
+        try:
+            data = json.loads(self.draft_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        self.main_character = data.get("main_character") if data.get("main_character") in {"Nam", "Nữ"} else "Nam"
+        self.ending = data.get("ending") if data.get("ending") in {"Bad Ending", "Open Ending", "Good Ending"} else "Good Ending"
+        try:
+            saved_count = data.get("chapter_count", 10)
+            self.chapter_count = int(saved_count) if not isinstance(saved_count, bool) and int(saved_count) >= 1 else 10
+        except (TypeError, ValueError):
+            self.chapter_count = 10
+        saved_style = str(data.get("narrative_style", "third_person"))
+        self.narrative_style = saved_style if saved_style in {"third_person", "first_person_healing"} else "third_person"
+        saved_audio_mode = data.get("audio_role_mode")
+        self.audio_role_mode = saved_audio_mode if saved_audio_mode in {"single", "multi"} else "multi"
+        self.project_idea = str(data.get("project_idea", "") or "").strip()
+
+    def save_project_idea(self, idea: str):
+        self.project_idea = str(idea or "").strip()
+        self._persist_script_draft()
+        return self.project_idea
+
+    def save_narrative_style(self, style: str):
+        style = str(style or "").strip()
+        if style not in {"third_person", "first_person_healing"}:
+            style = "third_person"
+        self.narrative_style = style
+        self._persist_script_draft()
+        return style
+
+    def save_project_setting(self, key: str, value: Any):
+        choices = {
+            "main_character": {"Nam", "Nữ"},
+            "ending": {"Bad Ending", "Open Ending", "Good Ending"},
+            "audio_role_mode": {"single", "multi"},
+        }
+        if key in choices:
+            value = value if value in choices[key] else {
+                "main_character": "Nam", "ending": "Good Ending", "audio_role_mode": "multi"
+            }[key]
+        elif key == "chapter_count":
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                value = 10
+            if value < 1:
+                value = 10
+        else:
+            raise ValueError(f"Cấu hình dự án không hỗ trợ: {key}")
+        setattr(self, key, value)
+        self._persist_script_draft()
+        return value
+
     def _load_script_draft(self):
         import json
         source_path = self.draft_path
@@ -408,9 +472,19 @@ class DesktopAppController:
             return False
         saved_chapters = data.get("chapters")
         if isinstance(saved_chapters, list):
-            self.chapters = [dict(chapter) for chapter in saved_chapters
-                             if isinstance(chapter, dict) and isinstance(chapter.get("script_text"), str)]
+            self.chapters = []
+            for chapter in saved_chapters:
+                if not isinstance(chapter, dict) or not isinstance(chapter.get("script_text"), str):
+                    continue
+                normalized = dict(chapter)
+                if self._is_placeholder_script(normalized.get("script_text")):
+                    normalized["script_text"] = ""
+                if self._chapter_has_generated_content(normalized) and not normalized.get("status"):
+                    normalized["status"] = "draft"
+                self.chapters.append(normalized)
         legacy_script = data.get("script_text")
+        if isinstance(legacy_script, str) and legacy_script.strip().casefold() == "kịch bản mới":
+            legacy_script = ""
         if not self.chapters and isinstance(legacy_script, str) and legacy_script:
             self.chapters = [{
                 "chapter_index": 1, "script_text": legacy_script,
@@ -453,30 +527,45 @@ class DesktopAppController:
         self.script_step_status = "Hoàn tất"
         return True
 
+    @staticmethod
+    def _is_placeholder_script(text: Any) -> bool:
+        normalized = str(text or "").strip().casefold()
+        return not normalized or normalized == "kịch bản mới"
+
+    @classmethod
+    def _chapter_has_generated_content(cls, chapter: dict[str, Any]) -> bool:
+        # Audio metadata cannot make an empty/placeholder chapter a generated
+        # chapter. Step 1 must reuse that chapter's slot instead of skipping it.
+        return not cls._is_placeholder_script(chapter.get("script_text"))
+
     def _persist_script_draft(self):
         from src.backend.api_config_service import _atomic_write_json
         self.draft_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.generated_script_text:
-            if 0 <= self.selected_chapter_index < len(self.chapters):
-                current = dict(self.chapters[self.selected_chapter_index])
-                current.update({
-                    "chapter_index": int(current.get("chapter_index", self.selected_chapter_index + 1)),
-                    "script_text": self.generated_script_text,
-                    "generation_request": self.last_generation_request or {},
-                    "tts_config": self.last_tts_config or {},
-                    "audio_path": current.get("audio_path", ""),
-                })
-                self.chapters[self.selected_chapter_index] = current
+        if not self._is_placeholder_script(self.generated_script_text):
+            chapter_number = int(getattr(
+                self, "selected_chapter_number", self.selected_chapter_index + 1
+            ))
+            # Resolve the record by its one-based chapter number, never by a
+            # positional index that can drift when chapters have gaps/reordering.
+            chapter_position = next(
+                (position for position, item in enumerate(self.chapters)
+                 if int(item.get("chapter_index", -1)) == chapter_number),
+                None,
+            )
+            current = dict(self.chapters[chapter_position]) if chapter_position is not None else {}
+            current.update({
+                "chapter_index": chapter_number,
+                "script_text": self.generated_script_text,
+                "generation_request": self.last_generation_request or {},
+                "tts_config": self.last_tts_config or {},
+                "audio_path": current.get("audio_path", self.voice_output_path),
+            })
+            if chapter_position is None:
+                self.chapters.append(current)
+                chapter_position = len(self.chapters) - 1
             else:
-                chapter_number = int(getattr(self, "selected_chapter_number", self.selected_chapter_index + 1))
-                self.chapters.append({
-                    "chapter_index": chapter_number,
-                    "script_text": self.generated_script_text,
-                    "generation_request": self.last_generation_request or {},
-                    "tts_config": self.last_tts_config or {},
-                    "audio_path": self.voice_output_path,
-                })
-                self.selected_chapter_index = len(self.chapters) - 1
+                self.chapters[chapter_position] = current
+            self.selected_chapter_index = chapter_position
         _atomic_write_json(self.draft_path, {
             "project_id": self.project_id,
             "chapters": self.chapters,
@@ -487,6 +576,12 @@ class DesktopAppController:
             "generation_request": self.last_generation_request or {},
             "tts_config": self.last_tts_config or {},
             "audio_path": self.voice_output_path,
+            "main_character": self.main_character,
+            "ending": self.ending,
+            "chapter_count": self.chapter_count,
+            "narrative_style": self.narrative_style,
+            "audio_role_mode": self.audio_role_mode,
+            "project_idea": self.project_idea,
         })
         return self.draft_path
 
@@ -504,6 +599,12 @@ class DesktopAppController:
         self._implicit_project = True
         self.project_id = candidate
         self.draft_path = project_dir / "chapters.json"
+        self.main_character = "Nam"
+        self.ending = "Good Ending"
+        self.chapter_count = 10
+        self.audio_role_mode = "multi"
+        self.narrative_style = "third_person"
+        self.project_idea = ""
         self.chapters = []
         self.selected_chapter_index = 0
         self.selected_chapter_number = 1
@@ -511,6 +612,7 @@ class DesktopAppController:
         self.generated_script_text = ""
         self.last_generation_request = None
         self.last_tts_config = None
+        self.narrative_style = "third_person"
         self.voice_output_path = ""
         self.generation_status = "Dự án mới · chưa có chương nào được tạo."
         self.script_step_status = "Chưa chạy"
@@ -526,11 +628,13 @@ class DesktopAppController:
         if match is None:
             if chapter_index < 1 or chapter_index > max(1, int(self.chapter_count)):
                 raise ValueError(f"Không tìm thấy chương {chapter_index}.")
-            if self.generated_script_text and 0 <= self.selected_chapter_index < len(self.chapters):
-                current = self.chapters[self.selected_chapter_index]
-                current.update({"script_text": self.generated_script_text,
-                                "generation_request": self.last_generation_request or {},
-                                "tts_config": self.last_tts_config or {}})
+            if self.generated_script_text:
+                current = next((chapter for chapter in self.chapters
+                                if int(chapter.get("chapter_index", -1)) == self.selected_chapter_number), None)
+                if current is not None:
+                    current.update({"script_text": self.generated_script_text,
+                                    "generation_request": self.last_generation_request or {},
+                                    "tts_config": self.last_tts_config or {}})
             self.selected_chapter_number = chapter_index
             self.selected_chapter_index = sum(
                 1 for chapter in self.chapters
@@ -546,11 +650,15 @@ class DesktopAppController:
             self.generation_status = f"Chương {chapter_index} chưa được tạo."
             self._persist_script_draft()
             return {"chapter_index": chapter_index, "script_text": "", "audio_path": ""}
-        if self.generated_script_text and 0 <= self.selected_chapter_index < len(self.chapters):
-            current = self.chapters[self.selected_chapter_index]
-            current.update({"script_text": self.generated_script_text,
-                            "generation_request": self.last_generation_request or {},
-                            "tts_config": self.last_tts_config or {}})
+        if self.generated_script_text:
+            current = next((chapter for chapter in self.chapters
+                            if int(chapter.get("chapter_index", -1)) == int(
+                                getattr(self, "selected_chapter_number", self.selected_chapter_index + 1)
+                            )), None)
+            if current is not None:
+                current.update({"script_text": self.generated_script_text,
+                                "generation_request": self.last_generation_request or {},
+                                "tts_config": self.last_tts_config or {}})
         self.selected_chapter_index = match
         self.selected_chapter_number = chapter_index
         chapter = self.chapters[match]
@@ -585,7 +693,7 @@ class DesktopAppController:
             chapter = by_number.get(number, {})
             audio = Path(str(chapter.get("audio_path") or "")).expanduser()
             has_voice = audio.is_file() and audio.stat().st_size > 0
-            has_script = bool(str(chapter.get("script_text") or "").strip())
+            has_script = self._chapter_has_generated_content(chapter)
             status = "Đã có voice" if has_voice else "Đã tạo" if has_script else "Chưa tạo"
             items.append({"chapter_index": number, "status": status, "chapter": chapter})
         return items
@@ -661,24 +769,34 @@ class DesktopAppController:
                 existing = Path(str(chapter.get("audio_path") or "")).expanduser()
                 if self._stop_chapter_batch.is_set():
                     break
-                if skip_rendered and existing.is_file() and existing.stat().st_size > 0:
+                has_valid_audio = existing.is_file() and existing.stat().st_size > 0
+                already_rendered = has_valid_audio or str(chapter.get("status", "")).strip().casefold() == "rendered"
+                if skip_rendered and already_rendered:
                     skipped.append(chapter_number)
+                    skip_reason = "đã có file render hợp lệ" if has_valid_audio else "status=rendered"
+                    _logger.info("Bỏ qua Chương %d (%s)", chapter_number, skip_reason)
                     if progress_callback:
                         progress_callback({"chapter_index": chapter_number, "position": position, "total": len(selected),
-                                           "completed": len(results), "errors": len(errors), "skipped": len(skipped), "state": "skipped"})
+                                           "completed": len(results), "errors": len(errors), "skipped": len(skipped),
+                                           "skip_reason": skip_reason, "state": "skipped"})
                     continue
                 if self._stop_chapter_batch.is_set():
                     break
+                chapter_started = time.monotonic()
+                char_count = len(str(chapter.get("script_text") or ""))
+                chapter_error = None
                 if progress_callback:
                     progress_callback({"chapter_index": chapter_number, "position": position, "total": len(selected),
-                                       "completed": len(results), "errors": len(errors), "skipped": len(skipped), "state": "running"})
+                                       "completed": len(results), "errors": len(errors), "skipped": len(skipped),
+                                       "char_count": char_count, "state": "running"})
                 _logger.info("Render tuần tự chương %d/%d (concurrency=1)", position, len(selected))
                 try:
                     self.select_chapter(chapter_number)
                     rendered = self._render_selected_chapter_unlocked(service=service, output_dir=output_dir)
                     results.append(rendered)
                 except Exception as exc:
-                    errors.append({"chapter_index": chapter_number, "error": str(exc)})
+                    chapter_error = str(exc)
+                    errors.append({"chapter_index": chapter_number, "error": chapter_error})
                     _logger.exception("Render chương %d thất bại", chapter_number)
                 finally:
                     if old_number is not None:
@@ -686,12 +804,15 @@ class DesktopAppController:
                             self.select_chapter(int(old_number))
                         except ValueError:
                             pass
+                elapsed = time.monotonic() - chapter_started
                 # The generator has already closed chunk files. Release per-chapter objects before continuing.
                 import gc
                 gc.collect()
                 if progress_callback:
                     progress_callback({"chapter_index": chapter_number, "position": position, "total": len(selected),
                                        "completed": len(results), "errors": len(errors), "skipped": len(skipped),
+                                       "char_count": char_count, "elapsed_seconds": elapsed,
+                                       "error": chapter_error,
                                        "state": "stopped" if self._stop_chapter_batch.is_set() else "complete"})
                 if self._stop_chapter_batch.is_set():
                     break
@@ -727,7 +848,7 @@ class DesktopAppController:
             if not path.is_file() or path.suffix.casefold() not in {".txt", ".md", ".json"}:
                 continue
             try:
-                raw = path.read_text(encoding="utf-8-sig")
+                raw = path.read_text(encoding="utf-8")
                 payloads: list[tuple[str, str, int | None]] = []
                 if path.suffix.casefold() == ".json":
                     data = __import__("json").loads(raw)
@@ -855,6 +976,7 @@ class DesktopAppController:
         if voice is not None: self.voice_gender = str(voice)
         if audio_role_mode is not None:
             self.audio_role_mode = str(audio_role_mode) if str(audio_role_mode) in {"single", "multi"} else "multi"
+            self._persist_script_draft()
         if language is not None: self.tts_language = str(language)
         if vieneu_base_url is not None:
             self.vieneu_url = str(vieneu_base_url).strip() or "http://localhost:8000"
@@ -1072,13 +1194,20 @@ class DesktopAppController:
         except (OSError, ValueError, TypeError):
             raise RuntimeError("Không tìm thấy cấu hình API đã lưu; lưu account và API trước khi chạy thử.") from None
         provider = next((dict(item) for item in saved.get("providers", []) if item.get("provider_id") == provider_id), None)
-        if provider is None and self.model_type == "official" and self.official_llm == "Claude":
-            suffix = "" if self.account_name == "Default" else "_" + account_key(self.account_name)
-            provider = next((dict(item) for item in saved.get("providers", []) if str(item.get("provider_id", "")) == "official_anthropic" + suffix and item.get("auth")), None)
         if provider is None and self.model_type == "official":
-            provider = next((dict(item) for item in saved.get("providers", []) if str(item.get("provider_id", "")).startswith("official_") and item.get("auth")), None)
+            raise RuntimeError(
+                f"Bước 1: chưa cấu hình API chính hãng cho {self.official_llm} ({provider_id}) "
+                f"trên account '{self.account_name}'. Hãy lưu API key/secret_ref cho {self.official_llm} trước khi chạy."
+            )
         if provider is None:
             raise RuntimeError("Bước 1: không tìm thấy provider LLM cho account đang chọn. Lưu API trước khi chạy thử.")
+        if self.model_type == "official":
+            auth = provider.get("auth") if isinstance(provider.get("auth"), dict) else {}
+            if not str(auth.get("secret_ref") or "").strip():
+                raise RuntimeError(
+                    f"Bước 1: provider chính hãng {self.official_llm} ({provider_id}) "
+                    f"chưa có secret_ref hợp lệ trên account '{self.account_name}'."
+                )
         from src.backend.api_config_service import get_llm_protocol
         provider["llm_protocol"] = get_llm_protocol(str(provider.get("provider_id", provider_id)), config_path=config_path) or (
             "anthropic_messages" if str(provider.get("base_url", "")).rstrip("/").lower().endswith("/messages")
@@ -1104,7 +1233,129 @@ class DesktopAppController:
         return self.run_script_step(genres=genres, character=character, ending=ending, chapter_count=chapter_count,
                                     voice=voice, service=service, output_dir=output_dir)
 
-    def run_script_step(self, *, genres=None, character=None, ending=None, chapter_count=None, voice=None, service=None, output_dir=None):
+    def run_script_batch(self, *, chapter_count=None, genres=None, character=None, ending=None, voice=None,
+                         resume=False, service=None, output_dir=None, chapter_completed_callback=None,
+                         chapter_started_callback=None):
+        """Generate chapters in order, persisting each draft before notifying the UI."""
+        total = int(chapter_count if chapter_count is not None else self.chapter_count)
+        if total < 1:
+            raise ValueError("Số chương phải là số nguyên từ 1 trở lên.")
+        self._persist_script_draft()
+        completed = []
+        skipped = []
+        for chapter_number in range(1, total + 1):
+            if self._stop_chapter_batch.is_set():
+                break
+            existing = next((chapter for chapter in self.chapters
+                             if int(chapter.get("chapter_index", -1)) == chapter_number), None)
+            if resume and existing is not None and self._chapter_has_generated_content(existing):
+                skipped.append(chapter_number)
+                _logger.info("Bỏ qua Chương %d (đã có kịch bản)", chapter_number)
+                if self._stop_chapter_batch.is_set():
+                    break
+                continue
+            self.select_chapter(chapter_number)
+            if callable(chapter_started_callback):
+                chapter_started_callback({"chapter_index": chapter_number, "total": total})
+            chapter_started = time.monotonic()
+            try:
+                def notify_completed():
+                    chapter_text = str(self.generated_script_text or "")
+                    chapter_result = {
+                        "chapter_index": chapter_number,
+                        "script_text": chapter_text,
+                        "char_count": len(chapter_text),
+                        "elapsed_seconds": time.monotonic() - chapter_started,
+                    }
+                    completed.append(chapter_result)
+                    if callable(chapter_completed_callback):
+                        chapter_completed_callback(dict(chapter_result))
+
+                self.run_script_step(
+                    genres=genres, character=character, ending=ending,
+                    chapter_count=total, voice=voice, service=service, output_dir=output_dir,
+                    chapter_completed_callback=notify_completed, batch_stop_event=self._stop_chapter_batch,
+                )
+            except Exception as exc:
+                self.script_step_status = "Thất bại"
+                raise RuntimeError(f"Tạo kịch bản Chương {chapter_number} thất bại: {exc}") from exc
+            if self._stop_chapter_batch.is_set():
+                break
+        return {
+            "ok": True,
+            "chapters": completed,
+            "skipped": skipped,
+            "stopped": self._stop_chapter_batch.is_set(),
+        }
+
+    @staticmethod
+    def _chapter_continuity_context(chapters: list[dict[str, Any]], chapter_index: int) -> dict[str, Any]:
+        """Freeze chapter 1 as canon and collect every available prior chapter."""
+        if chapter_index < 2:
+            return {}
+        prior = sorted(
+            (item for item in chapters
+             if isinstance(item, dict)
+             and str(item.get("chapter_index", "")).isdigit()
+             and 1 <= int(item["chapter_index"]) < chapter_index
+             and isinstance(item.get("script_text"), str)
+             and item["script_text"].strip()),
+            key=lambda item: int(item["chapter_index"]),
+        )
+        first = next((item for item in prior if int(item.get("chapter_index", 0) or 0) == 1), None)
+        if first is None:
+            raise RuntimeError("Không thể nối chương: thiếu bản thảo Chương 1 để khóa Story Bible.")
+        expected = list(range(1, chapter_index))
+        actual = [int(item.get("chapter_index", 0) or 0) for item in prior]
+        missing = [index for index in expected if index not in actual]
+        if missing:
+            raise RuntimeError(
+                "Không thể nối chương: cần hoàn tất các chương trước trước khi viết tiếp (thiếu "
+                + ", ".join(str(index) for index in missing) + ")."
+            )
+
+        def chapter_source(item: dict[str, Any]) -> dict[str, Any]:
+            request = item.get("generation_request")
+            request = dict(request) if isinstance(request, dict) else {}
+            existing_bible = request.get("story_bible")
+            return {
+                "chapter_index": int(item.get("chapter_index", 0) or 0),
+                "generation_request": request,
+                "story_bible": existing_bible if isinstance(existing_bible, (dict, list, str)) else None,
+                "script_text": item["script_text"],
+            }
+
+        locked_first = chapter_source(first)
+        story_bible = {
+            "locked_from_chapter_1": locked_first,
+            "locked_fields": [
+                "tên nhân vật", "xưng hô", "địa danh", "mốc thời gian/ngày tháng", "đạo cụ quan trọng",
+            ],
+        }
+        completed_beats = []
+        for item in prior:
+            request = item.get("generation_request")
+            beats = request.get("beats", []) if isinstance(request, dict) else []
+            completed_beats.append({
+                "chapter_index": int(item.get("chapter_index", 0) or 0),
+                "beats": list(beats) if isinstance(beats, (list, tuple)) else [],
+                # The complete text is the authoritative record when an outline
+                # beat is absent or differs from what the chapter actually did.
+                "completed_chapter_text": item["script_text"],
+            })
+        previous_text = str(prior[-1]["script_text"])
+        paragraphs = [part.strip() for part in re.split(r"\n\s*\n", previous_text) if part.strip()]
+        hook = paragraphs[-1] if paragraphs else previous_text[-1200:]
+        if len(hook) > 2400:
+            sentences = [part.strip() for part in re.split(r"(?<=[.!?…])\s+", hook) if part.strip()]
+            hook = " ".join(sentences[-3:]) if sentences else hook[-1200:]
+        return {
+            "story_bible": story_bible,
+            "completed_beats": completed_beats,
+            "previous_chapter_hook": hook,
+        }
+
+    def run_script_step(self, *, genres=None, character=None, ending=None, chapter_count=None, voice=None, service=None, output_dir=None, chapter_completed_callback=None, batch_stop_event=None):
         chosen_genres = list(genres if genres is not None else self.genres)
         unique_genres = []
         seen_genres = set()
@@ -1133,6 +1384,17 @@ class DesktopAppController:
             raise RuntimeError("Bước 1: " + " ".join(issues))
         provider_config, tts_provider = self._generation_config()
         provider_id = str(provider_config.get("provider", {}).get("provider_id", ""))
+        provider_name = str(provider_config.get("provider", {}).get("display_name") or provider_id)
+        model_name = str(provider_config.get("model") or "")
+        effort_label = self.llm_effort or "Mặc định"
+        log_cb = getattr(self, "log_callback", None)
+
+        def _emit_step1_log(level: str, msg: str) -> None:
+            _logger.log(getattr(logging, {"INFO": "INFO", "WARN": "WARNING", "ERROR": "ERROR"}.get(level, "INFO")), "%s", msg)
+            if callable(log_cb):
+                log_cb(level, msg)
+
+        _emit_step1_log("INFO", f"Bước 1 bắt đầu · provider={provider_name} · model={model_name} · effort={effort_label}")
         provider_config.setdefault("llm_settings", {}).update({
             "effort": self.llm_effort,
             "connect_timeout": self.llm_connect_timeout,
@@ -1140,9 +1402,19 @@ class DesktopAppController:
             "max_tokens": self.llm_max_tokens_override,
             "stream": self.llm_stream,
         })
+
         def profile_generator(name):
-            return generate_genre_profile(provider_config, name,
-                settings=provider_config.get("llm_settings"), cancel_event=self._llm_cancel_event)
+            started = time.monotonic()
+            _emit_step1_log("INFO", f"Bước 1: đang tạo hồ sơ thể loại '{name}' · model={model_name} · effort={effort_label}")
+            try:
+                generated = generate_genre_profile(provider_config, name,
+                    settings=provider_config.get("llm_settings"), cancel_event=self._llm_cancel_event)
+            except Exception as exc:
+                _emit_step1_log("ERROR", f"Bước 1: lỗi tạo hồ sơ thể loại '{name}' sau {time.monotonic() - started:.1f}s: {exc}")
+                raise
+            _emit_step1_log("INFO", f"Bước 1: xong hồ sơ thể loại '{name}' sau {time.monotonic() - started:.1f}s ({len(str(generated or ''))} ký tự)")
+            return generated
+
         profile_warning_messages = []
         genre_profile = merge_genre_profiles(
             chosen_genres,
@@ -1150,30 +1422,57 @@ class DesktopAppController:
                 name, generator=profile_generator, on_warning=profile_warning_messages.append,
             ),
         )
+        # A fresh-project UI can carry a display-only placeholder.  Never flush
+        # that placeholder as a chapter or let it consume chapter 1's slot.
+        if self._is_placeholder_script(self.generated_script_text):
+            self.generated_script_text = ""
         # Flush the active draft first so edits made since the last UI save survive.
         if self.generated_script_text:
             self._persist_script_draft()
-        # Each successful generation gets a new chapter record; existing drafts/audio remain intact.
+        # Reuse the selected chapter slot when it already exists (especially the
+        # first slot of a new project); only append when this is a genuinely new
+        # chapter number.  The UI uses one-based chapter numbers but the list is
+        # zero-based, so the selected chapter number must never be used as a list
+        # index directly.
         previous_script = self.generated_script_text
         previous_request = self.last_generation_request
         previous_config = self.last_tts_config
         selected_number = getattr(self, "selected_chapter_number", None)
-        if selected_number is not None and 1 <= int(selected_number) <= int(count) and not any(
-            int(chapter.get("chapter_index", -1)) == int(selected_number) for chapter in self.chapters
-        ):
+        if selected_number is not None:
+            # Single-chapter Step 1 always force-rewrites exactly the selected
+            # chapter; never silently fall back to another slot when count changed.
+            if not 1 <= int(selected_number) <= int(count):
+                raise RuntimeError(
+                    f"Chương đang chọn ({selected_number}) nằm ngoài tổng số chương ({int(count)})."
+                )
             next_chapter_index = int(selected_number)
         else:
             next_chapter_index = next((chapter_number for chapter_number in range(1, int(count) + 1)
                                        if not any(int(chapter.get("chapter_index", -1)) == chapter_number
+                                                  and self._chapter_has_generated_content(chapter)
                                                   for chapter in self.chapters)), None)
         if next_chapter_index is None:
             raise RuntimeError(f"Đã tạo đủ {int(count)} chương theo thiết lập hiện tại.")
+        existing_chapter_position = next(
+            (index for index, chapter in enumerate(self.chapters)
+             if int(chapter.get("chapter_index", -1)) == next_chapter_index),
+            None,
+        )
+        is_rewriting_chapter = existing_chapter_position is not None and self._chapter_has_generated_content(
+            self.chapters[existing_chapter_position]
+        )
+        if is_rewriting_chapter:
+            _emit_step1_log("INFO", f"Bước 1: viết lại (force rewrite) Chương {next_chapter_index}")
+        continuity_context = self._chapter_continuity_context(self.chapters, next_chapter_index)
         request = {"genres": chosen_genres, "character": character or self.main_character,
                    "ending": ending or self.ending, "chapter_count": 1, "chapter_index": next_chapter_index,
                    "total_chapters": int(count), "arc_total_chapters": None, "voice": voice or self.voice_gender,
-                   "account": self.account_name, "creative_brief": self.creative_brief, "_step": "script",
-                   "audio_mode": self.audio_role_mode, "effort": self.llm_effort,
-                   "genre_profile": genre_profile}
+                   "account": self.account_name, "creative_brief": self.creative_brief,
+                   "project_idea": self.project_idea, "_step": "script",
+                   "audio_mode": self.audio_role_mode, "narrative_style": self.narrative_style,
+                   "effort": self.llm_effort, "genre_profile": genre_profile}
+        if continuity_context:
+            request.update(continuity_context)
         self.script_step_status, self.tts_step_status = "Đang chạy", "Chờ bước 1"
         self.tts_progress = 0.0
         def update_stage(stage, status):
@@ -1232,6 +1531,7 @@ class DesktopAppController:
                                "postprocess_preset": self.vieneu_preset},
                 "stage_callback": update_stage, "output_dir": output_dir,
                 "llm_progress_callback": update_llm_progress, "cancel_event": self._llm_cancel_event,
+                "batch_stop_event": batch_stop_event,
             }
             import inspect
             accepted = inspect.signature(generation_service).parameters
@@ -1248,16 +1548,37 @@ class DesktopAppController:
                 self._persist_script_draft()
             raise
         self.generated_script_text = str(result.get("script_text") or result.get("text") or "").strip()
+        if not self.generated_script_text:
+            self.generated_script_text = previous_script
+            self.last_generation_request = previous_request
+            self.last_tts_config = previous_config
+            self.script_step_status = "Thất bại"
+            raise RuntimeError("Bước 1: LLM không trả về nội dung kịch bản.")
         chapter_record = {
             "chapter_index": next_chapter_index,
             "script_text": self.generated_script_text,
             "generation_request": dict(request),
             "tts_config": {},
             "audio_path": "",
+            "status": "draft",
         }
-        self.chapters.append(chapter_record)
-        self.selected_chapter_index = len(self.chapters) - 1
+        if existing_chapter_position is None:
+            self.chapters.append(chapter_record)
+            existing_chapter_position = len(self.chapters) - 1
+        else:
+            # Rewrite replaces only this chapter completely, clearing stale
+            # audio/render status and metadata while leaving other chapters intact.
+            self.chapters[existing_chapter_position] = chapter_record
+        self.selected_chapter_index = existing_chapter_position
         self.selected_chapter_number = next_chapter_index
+        # Checkpoint the fresh LLM output before post-write guidance or the next
+        # batch chapter can run; _persist_script_draft uses an atomic JSON write.
+        self.last_generation_request = dict(request)
+        self.last_tts_config = {}
+        self.voice_output_path = ""
+        self._persist_script_draft()
+        if callable(chapter_completed_callback):
+            chapter_completed_callback()
         post_write_guidance = build_creative_guidance(
             request.get("creative_brief", ""), outline_enabled=False,
             context_enabled=False, psychology_enabled=False,
@@ -1266,6 +1587,10 @@ class DesktopAppController:
             genre=", ".join(chosen_genres), character=request["character"],
             scene=request.get("scene", ""), emotion=request.get("emotion", ""),
             planned_beats=outline["beats"] if outline is not None else None,
+            story_bible=continuity_context.get("story_bible"),
+            chapter_index=next_chapter_index, total_chapters=int(count), ending=request.get("ending", ""),
+            completed_beats=continuity_context.get("completed_beats"),
+            previous_chapter_hook=continuity_context.get("previous_chapter_hook", ""),
             genre_profile={"forbidden_cliches": genre_profile["forbidden_cliches"], "must_have_elements": genre_profile["must_have_elements"], "tone_and_pacing": genre_profile["tone_and_pacing"]})
         self.last_creative_guidance = {
             "agents": [*guidance["agents"], *post_write_guidance["agents"]],
@@ -1903,8 +2228,16 @@ class VideDesktopApp:
         self._log_records = getattr(self, "_log_records", [])
         self.ui_font_spec = get_font_spec("body", family=resolve_font_family())
         self.ui_type_scale = TYPOGRAPHY_SCALE
+        self._project_idea_save_after_id = None
+        if hasattr(self.root, "protocol"):
+            self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build_shell()
         self._navigate("dashboard")
+
+    def _on_close(self):
+        self._flush_project_idea()
+        if hasattr(self, "root") and self.root is not None:
+            self.root.destroy()
 
     @property
     def dark(self): return self.theme_mode == "dark"
@@ -2416,11 +2749,39 @@ class VideDesktopApp:
         self.genre_delete_menu.pack(side="left", padx=5)
         self._button(add, "Xóa", self._delete_genre, "secondary", width=54).pack(side="left", padx=2)
         self.genre_info = ctk.CTkLabel(left, text="", anchor="w", text_color=self.colors["muted"]); self.genre_info.pack(fill="x", padx=16)
+        self._label(left, "Mô tả ngắn / Ý tưởng khởi đầu (tùy chọn)")
+        self.project_idea_box = ctk.CTkTextbox(left, height=58, wrap="word")
+        style_textbox(self.project_idea_box, mode=self.theme_mode)
+        self.project_idea_placeholder = "VD: Nam chính và nữ chính gặp nhau qua một sự cố ở bệnh viện..."
+        self._set_project_idea_widget(self.controller.project_idea)
+        self.project_idea_box.pack(fill="x", padx=16, pady=(0, 8))
+        self.project_idea_box.bind("<FocusIn>", self._project_idea_focus_in)
+        self.project_idea_box.bind("<FocusOut>", self._project_idea_focus_out)
+        self.project_idea_box.bind("<KeyRelease>", self._project_idea_changed)
         self._label(left, "Nhân vật chính"); self.character = ctk.StringVar(value=self.controller.main_character)
-        ctk.CTkSegmentedButton(left, values=["Nam", "Nữ"], variable=self.character, command=lambda value: setattr(self.controller, "main_character", value)).pack(anchor="w", padx=16)
+        self.character_segmented = ctk.CTkSegmentedButton(left, values=["Nam", "Nữ"], variable=self.character,
+            command=lambda value: self.controller.save_project_setting("main_character", value))
+        self.character_segmented.pack(anchor="w", padx=16)
         self._label(left, "Ending"); self.ending = ctk.StringVar(value=self.controller.ending)
-        ctk.CTkSegmentedButton(left, values=["Bad Ending", "Open Ending", "Good Ending"], variable=self.ending, command=lambda value: setattr(self.controller, "ending", value)).pack(fill="x", padx=16)
+        self.ending_segmented = ctk.CTkSegmentedButton(left, values=["Bad Ending", "Open Ending", "Good Ending"], variable=self.ending,
+            command=lambda value: self.controller.save_project_setting("ending", value))
+        self.ending_segmented.pack(fill="x", padx=16)
+        self._sync_story_segmented_buttons()
+        if getattr(self, "root", None) is not None and hasattr(self.root, "after"):
+            self.root.after(0, self._sync_story_segmented_buttons)
         self._label(left, "Số chương"); self.chapter = ctk.CTkEntry(left, width=130); self.chapter.insert(0, str(self.controller.chapter_count)); self.chapter.pack(anchor="w", padx=16, pady=(0, 4))
+        self._label(left, "Ngôi kể")
+        narrative_style_labels = {
+            "first_person_healing": 'Ngôi thứ 1 ("Tôi")',
+            "third_person": "Ngôi thứ 3 (Mặc định)",
+        }
+        narrative_style_values = list(narrative_style_labels.values())
+        self.narrative_style_var = ctk.StringVar(value=narrative_style_labels.get(
+            self.controller.narrative_style, narrative_style_values[0]))
+        ctk.CTkOptionMenu(left, values=narrative_style_values, variable=self.narrative_style_var,
+            command=lambda value: self.controller.save_narrative_style(
+                next(key for key, label in narrative_style_labels.items() if label == value)
+            )).pack(fill="x", padx=16, pady=(0, 6))
         self._label(left, "Chế độ Audio")
         self.audio_role_mode_var = ctk.StringVar(value="Không phân vai (1 giọng)" if self.controller.audio_role_mode == "single" else "Phân vai (nhiều giọng)")
         ctk.CTkOptionMenu(left, values=["Không phân vai (1 giọng)", "Phân vai (nhiều giọng)"],
@@ -2511,8 +2872,13 @@ class VideDesktopApp:
                                                   variable=self.chapter_selector_var,
                                                   command=self._chapter_selector_changed)
         self.chapter_selector.pack(side="left", fill="x", expand=True, padx=(0, 4))
-        self._button(chapter_row, "Mở / sửa", self._edit_selected_chapter, "secondary").pack(side="left", padx=(0, 5))
-        self._button(chapter_row, "Dự án mới", self._create_new_project, "ghost").pack(side="left")
+        self._refresh_chapter_selector()
+        self.edit_selected_chapter_button = self._button(
+            chapter_row, "Mở / sửa", self._edit_selected_chapter, "secondary")
+        self.edit_selected_chapter_button.pack(side="left", padx=(0, 5))
+        self.create_new_project_button = self._button(
+            chapter_row, "Dự án mới", self._create_new_project, "ghost")
+        self.create_new_project_button.pack(side="left")
         render_section = self._card(right, elevated=True, corner_radius=10)
         render_section.pack(fill="x", padx=14, pady=(0, 8))
         self.combine_chapters_var = ctk.BooleanVar(value=False)
@@ -2525,11 +2891,18 @@ class VideDesktopApp:
         ctk.CTkCheckBox(render_options, text="Bỏ qua chương đã render (Resume)", variable=self.skip_rendered_var).pack(side="left")
         self.batch_actions = ctk.CTkFrame(render_section, fg_color="transparent")
         self.batch_actions.pack(fill="x", padx=10, pady=(3, 8))
-        self._button(self.batch_actions, "Render tất cả chương", self._render_all_chapters,
-                     "secondary").pack(side="left", padx=(0, 6))
+        self.render_all_chapters_button = self._button(
+            self.batch_actions, "Render tất cả chương", self._render_all_chapters, "secondary")
+        self.render_all_chapters_button.pack(side="left", padx=(0, 6))
         self.multi_select_button = self._button(self.batch_actions, "Chọn nhiều (0)", self._select_and_render_chapters,
                                                 "secondary")
-        self.multi_select_button.pack(side="left")
+        self.multi_select_button.pack(side="left", padx=(0, 6))
+        self.resume_script_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(self.batch_actions, text="Resume kịch bản", variable=self.resume_script_var).pack(side="left", padx=(0, 6))
+        self.generate_all_scripts_button = self._button(
+            self.batch_actions, "Tạo kịch bản tất cả chương", self._generate_all_scripts, "primary"
+        )
+        self.generate_all_scripts_button.pack(side="left")
         self.batch_progress_frame = ctk.CTkFrame(render_section, fg_color="transparent")
         self.batch_progress_frame.pack(fill="x", padx=10, pady=(0, 8))
         self.batch_progress_bar = ctk.CTkProgressBar(self.batch_progress_frame)
@@ -3294,6 +3667,56 @@ class VideDesktopApp:
         if hasattr(self, "genre_info"):
             self.genre_info.configure(text="Đã chọn: " + ", ".join(self.controller.genres), text_color=self.colors["muted"])
 
+    def _set_project_idea_widget(self, value):
+        self.project_idea_box.delete("1.0", "end")
+        if value:
+            self.project_idea_box.insert("1.0", value)
+        elif not self.project_idea_box.focus_get():
+            self.project_idea_box.insert("1.0", self.project_idea_placeholder)
+            self.project_idea_box.configure(text_color=self.colors["muted"])
+
+    def _project_idea_focus_in(self, _event=None):
+        if self.project_idea_box.get("1.0", "end-1c") == self.project_idea_placeholder:
+            self.project_idea_box.delete("1.0", "end")
+            self.project_idea_box.configure(text_color=self.colors["text"])
+
+    def _cancel_project_idea_debounce(self):
+        after_id = getattr(self, "_project_idea_save_after_id", None)
+        if after_id is not None:
+            self._project_idea_save_after_id = None
+            root = getattr(self, "root", None)
+            if root is not None and hasattr(root, "after_cancel"):
+                try:
+                    root.after_cancel(after_id)
+                except Exception:
+                    pass
+
+    def _flush_project_idea(self):
+        self._cancel_project_idea_debounce()
+        if hasattr(self, "project_idea_box"):
+            value = self.project_idea_box.get("1.0", "end-1c")
+            placeholder = getattr(self, "project_idea_placeholder", "")
+            if value != placeholder:
+                self.controller.save_project_idea(value)
+
+    def _project_idea_focus_out(self, _event=None):
+        self._flush_project_idea()
+        if not self.controller.project_idea:
+            self._set_project_idea_widget("")
+
+    def _project_idea_changed(self, _event=None):
+        if not hasattr(self, "project_idea_box"):
+            return
+        value = self.project_idea_box.get("1.0", "end-1c")
+        if value == getattr(self, "project_idea_placeholder", ""):
+            return
+        root = getattr(self, "root", None)
+        if root is None or not hasattr(root, "after"):
+            self.controller.save_project_idea(value)
+            return
+        self._cancel_project_idea_debounce()
+        self._project_idea_save_after_id = root.after(450, self._flush_project_idea)
+
     def _select_primary_genre(self, genre):
         self.controller.select_primary_genre(genre)
         self._sync_genre_widgets()
@@ -3349,6 +3772,28 @@ class VideDesktopApp:
             if hasattr(button, "pack_forget"):
                 button.pack_forget()
 
+    def _llm_progress_ui_callback(self, root, *, effort=None):
+        """Return the shared SSE progress renderer used by single and batch runs."""
+        effort_label = str(effort or getattr(self.controller, "llm_effort", "") or "Mặc định")
+
+        def update(event):
+            progress = dict(event)
+            progress["effort"] = effort_label
+            self.controller.llm_progress = progress
+
+            def apply():
+                if hasattr(self, "llm_progress_label"):
+                    self.llm_progress_label.configure(
+                        text=(f"{progress.get('substep', 'LLM')} · {progress.get('model', '')} · {effort_label} · "
+                              f"đã chờ {progress.get('elapsed_seconds', 0):.0f}s · "
+                              f"{progress.get('received_characters', 0)} ký tự nhận · "
+                              f"SSE {progress.get('streaming', False)}")
+                    )
+
+            root.after(0, apply)
+
+        return update
+
     def _cancel_llm_request(self):
         event = getattr(self.controller, "_llm_cancel_event", None)
         if event is not None:
@@ -3362,6 +3807,9 @@ class VideDesktopApp:
         return False
 
     def _run_configuration_test(self):
+        if getattr(self, "_batch_running", False):
+            return {"ok": False, "error": "Hãy đợi batch hiện tại hoàn tất trước khi chạy thử."}
+        self._flush_project_idea()
         try:
             count = self.chapter.get().strip()
             self.controller.chapter_count = int(count)
@@ -3369,6 +3817,11 @@ class VideDesktopApp:
             count = self.chapter.get().strip() if hasattr(self, "chapter") else ""
         self.controller.main_character = self.character.get()
         self.controller.ending = self.ending.get()
+        if hasattr(self, "narrative_style_var"):
+            style_label = self.narrative_style_var.get()
+            self.controller.narrative_style = (
+                "first_person_healing" if "Ngôi thứ 1" in str(style_label) else "third_person"
+            )
         self.controller.progress_callback = lambda _stage, _status, progress: self.tts_progress_bar.set(progress) if hasattr(self, "tts_progress_bar") else None
         self.controller.voice_gender = self.voice.get()
         if hasattr(self, "outline_agent_var"):
@@ -3404,8 +3857,22 @@ class VideDesktopApp:
             self.run_test_button.configure(state="disabled", text="Đang tạo…")
         self.controller.script_step_status, self.controller.tts_step_status = "Đang chạy", "Chờ bước 1"
         self.controller._llm_cancel_event = threading.Event()
+        effective_connect, effective_read = effective_llm_timeouts(
+            {"connect_timeout": getattr(self.controller, "llm_connect_timeout", 20),
+             "read_timeout": getattr(self.controller, "llm_read_timeout_override", None)},
+            effort=getattr(self.controller, "llm_effort", ""),
+        )
+        self._log(
+            "INFO",
+            f"Bước 1 LLM timeout thực tế: connect_timeout={effective_connect}s · "
+            f"read_timeout={effective_read}s · model={self.controller.official_model if self.controller.model_type == 'official' else self.controller.gateway_model} · "
+            f"effort={getattr(self.controller, 'llm_effort', '') or 'Mặc định'}",
+        )
         if hasattr(self, "llm_progress_label"):
             self.llm_progress_label.configure(text=f"Đang chuẩn bị · {self.controller.official_model if self.controller.model_type == 'official' else self.controller.gateway_model} · {self.controller.llm_effort or 'Mặc định'}")
+        root = getattr(self, "root", None)
+        if root is not None and hasattr(root, "after"):
+            self.controller.llm_progress_callback = self._llm_progress_ui_callback(root)
         self._set_llm_cancel_visible(True)
         try:
             self.controller.chapter_count = int(self.chapter.get().strip())
@@ -3418,47 +3885,89 @@ class VideDesktopApp:
         character = self.character.get()
         ending = self.ending.get()
         voice = self.voice.get()
+        run_started = time.monotonic()
 
         def _finish_success(result):
-            self._update_step_labels()
-            if hasattr(self, "tts_progress_bar"):
-                self.tts_progress_bar.set(self.controller.tts_progress)
-            self.config_test_status.configure(text="Bước 1 hoàn tất: bản thảo đã lưu; hãy tạo voice preview để duyệt giọng.", text_color="#36a269")
-            self._refresh_chapter_selector()
-            if hasattr(self, "script_draft_button"):
-                self.script_draft_button.configure(state="normal")
-            self._refresh_chapter_selector()
-            if hasattr(self, "render_selected_button"):
-                self.render_selected_button.configure(state="normal")
-            if hasattr(self, "approve_preview_button"):
-                self.approve_preview_button.configure(state="disabled", text="Chốt giọng & render phần còn lại")
-            if hasattr(self, "preview_label"):
-                self.preview_label.configure(text="Kịch bản đã tạo · chưa xuất voice preview.")
-            if hasattr(self, "voice"):
-                self.controller.voice_gender = self.voice.get()
-            if hasattr(self, "tts_mode"):
-                self.controller.tts_mode = {"VieNeu-TTS (Local API)": "vieneu", "gTTS (qua Internet)": "gtts", "Endpoint riêng /audio/speech": "custom"}.get(self.tts_mode.get(), self.controller.tts_mode)
-            if hasattr(self, "tts_url_entry"):
-                self.controller.tts_url = self.tts_url_entry.get().strip() or "http://localhost:8000"
-            if hasattr(self, "tts_language"):
-                self.controller.tts_language = self.tts_language.get().rsplit("·", 1)[-1].strip()
-            if hasattr(self, "vieneu_voice_menus"):
-                self.controller.vieneu_voice_map = {key: pair[0].get() for key, pair in self.vieneu_voice_menus.items()}
-            if hasattr(self, "vieneu_preset_var"):
-                self.controller.vieneu_preset = "" if self.vieneu_preset_var.get() == "Không hậu kỳ" else self.vieneu_preset_var.get()
-            self.controller._persist_script_draft()
-            if hasattr(self, "render_selected_button"):
-                self.render_selected_button.configure(state="normal")
-            if hasattr(self, "run_test_button"):
-                self.run_test_button.configure(state="normal", text="Chạy thử · Bước 1")
-            self.controller._llm_cancel_event = None
-            self._set_llm_cancel_visible(False)
-            self._update_audio_role_status()
-            return {"ok": True, "mode": "script_only", "script_status": self.controller.script_step_status,
-                    "tts_status": self.controller.tts_step_status, "result": result}
+            persist_error = None
+            try:
+                self._update_step_labels()
+                if hasattr(self, "tts_progress_bar"):
+                    self.tts_progress_bar.set(self.controller.tts_progress)
+                self._refresh_chapter_selector()
+                if hasattr(self, "script_draft_button"):
+                    self.script_draft_button.configure(state="normal")
+                if hasattr(self, "render_selected_button"):
+                    self.render_selected_button.configure(state="normal")
+                if hasattr(self, "approve_preview_button"):
+                    self.approve_preview_button.configure(state="disabled", text="Chốt giọng & render phần còn lại")
+                if hasattr(self, "preview_label"):
+                    self.preview_label.configure(text="Kịch bản đã tạo · chưa xuất voice preview.")
+                if hasattr(self, "voice"):
+                    self.controller.voice_gender = self.voice.get()
+                if hasattr(self, "tts_mode"):
+                    self.controller.tts_mode = {"VieNeu-TTS (Local API)": "vieneu", "gTTS (qua Internet)": "gtts", "Endpoint riêng /audio/speech": "custom"}.get(self.tts_mode.get(), self.controller.tts_mode)
+                if hasattr(self, "tts_url_entry"):
+                    self.controller.tts_url = self.tts_url_entry.get().strip() or "http://localhost:8000"
+                if hasattr(self, "tts_language"):
+                    self.controller.tts_language = self.tts_language.get().rsplit("·", 1)[-1].strip()
+                if hasattr(self, "vieneu_voice_menus"):
+                    self.controller.vieneu_voice_map = {key: pair[0].get() for key, pair in self.vieneu_voice_menus.items()}
+                if hasattr(self, "vieneu_preset_var"):
+                    self.controller.vieneu_preset = "" if self.vieneu_preset_var.get() == "Không hậu kỳ" else self.vieneu_preset_var.get()
+                try:
+                    self.controller._persist_script_draft()
+                except Exception as exc:
+                    persist_error = exc
+                    if hasattr(self, "_log"):
+                        self._log("ERROR", f"Bước 1: đã nhận kết quả nhưng lưu bản thảo thất bại: {exc}")
+                elapsed = time.monotonic() - run_started
+                chapter_no = getattr(self.controller, "selected_chapter_number", 1)
+                char_count = len(str(getattr(self.controller, "generated_script_text", "") or ""))
+                if persist_error is None:
+                    if hasattr(self, "config_test_status"):
+                        self.config_test_status.configure(
+                            text="Bước 1 hoàn tất: bản thảo đã lưu; hãy tạo voice preview để duyệt giọng.",
+                            text_color="#36a269",
+                        )
+                    if hasattr(self, "_log"):
+                        self._log(
+                            "INFO",
+                            f"Bước 1 hoàn tất · Chương {chapter_no} · {char_count} ký tự · {elapsed:.1f}s",
+                        )
+                else:
+                    if hasattr(self, "config_test_status"):
+                        self.config_test_status.configure(
+                            text=f"Bước 1 đã nhận {char_count} ký tự nhưng lưu bản thảo lỗi: {persist_error}",
+                            text_color="#d34b52",
+                        )
+                self._update_audio_role_status()
+            finally:
+                if hasattr(self, "tts_progress_bar"):
+                    self.tts_progress_bar.set(0)
+                if hasattr(self, "render_selected_button"):
+                    self.render_selected_button.configure(state="normal")
+                if hasattr(self, "run_test_button"):
+                    self.run_test_button.configure(state="normal", text="Chạy thử · Bước 1")
+                self.controller._llm_cancel_event = None
+                self._set_llm_cancel_visible(False)
+                self._reset_stop_ui("Đã dừng.", force_status=False)
+            return {
+                "ok": persist_error is None,
+                "mode": "script_only",
+                "script_status": self.controller.script_step_status,
+                "tts_status": self.controller.tts_step_status,
+                "result": result,
+                **({"error": str(persist_error)} if persist_error is not None else {}),
+            }
 
         def _finish_error(exc):
             message = str(exc)
+            was_cancelled = bool(
+                (getattr(self.controller, "_llm_cancel_event", None) is not None
+                 and self.controller._llm_cancel_event.is_set())
+                or "đã hủy" in message.casefold()
+                or "cancelled" in message.casefold()
+            )
             if message.startswith("Bước 1:") and self.controller.script_step_status == "Hoàn tất":
                 self.controller.script_step_status = "Thất bại"
             if self.controller.script_step_status == "Đang chạy":
@@ -3468,31 +3977,34 @@ class VideDesktopApp:
                     self.controller.script_step_status = "Hoàn tất"
                     self.controller.tts_step_status = "Thất bại"
             self._update_step_labels()
-            self.config_test_status.configure(text=message, text_color="#d34b52")
+            self.config_test_status.configure(text=message, text_color="#b87919" if was_cancelled else "#d34b52")
             if hasattr(self, "preview_label"): self.preview_label.configure(text="Voice chưa được tạo.")
             if hasattr(self, "run_test_button"):
                 self.run_test_button.configure(state="normal", text="Chạy thử · Bước 1")
+            if hasattr(self, "tts_progress_bar") and was_cancelled:
+                self.tts_progress_bar.set(0)
             self.controller._llm_cancel_event = None
             self._set_llm_cancel_visible(False)
+            self._reset_stop_ui("Đã hủy theo yêu cầu." if was_cancelled else "Đã dừng.", force_status=was_cancelled)
             if hasattr(self, "llm_progress_label"):
-                self.llm_progress_label.configure(text="LLM: request đã kết thúc hoặc thất bại.")
+                self.llm_progress_label.configure(
+                    text="Đã hủy theo yêu cầu." if was_cancelled else "LLM: request đã kết thúc hoặc thất bại."
+                )
             if hasattr(self, "_log"):
-                self._log("ERROR", message)
+                self._log("INFO" if was_cancelled else "ERROR", message)
             self._update_audio_role_status()
             return {"ok": False, "mode": "provider_generation", "script_status": self.controller.script_step_status,
                     "tts_status": self.controller.tts_step_status, "error": message}
 
         root = getattr(self, "root", None)
         if root is not None and hasattr(root, "after"):
+            self.controller.log_callback = lambda level, msg: root.after(
+                0, lambda lv=level, text=msg: self._log(lv, text) if hasattr(self, "_log") else None
+            )
             self.controller.progress_callback = lambda _stage, _status, progress: root.after(
                 0, lambda p=progress: self.tts_progress_bar.set(p) if hasattr(self, "tts_progress_bar") else None
             )
-            def _llm_ui_progress(event):
-                text = (f"{event.get('substep', 'LLM')} · {event.get('model', '')} · "
-                        f"đã chờ {event.get('elapsed_seconds', 0):.0f}s · "
-                        f"{event.get('received_characters', 0)} ký tự nhận · SSE {event.get('streaming', False)}")
-                root.after(0, lambda value=text: self.llm_progress_label.configure(text=value) if hasattr(self, "llm_progress_label") else None)
-            self.controller.llm_progress_callback = _llm_ui_progress
+            self.controller.llm_progress_callback = self._llm_progress_ui_callback(root)
 
             def _worker():
                 try:
@@ -3506,6 +4018,9 @@ class VideDesktopApp:
             threading.Thread(target=_worker, daemon=True).start()
             return {"ok": True, "mode": "async_started"}
 
+        if hasattr(self, "_log"):
+            self.controller.log_callback = self._log
+
         try:
             result = self.controller.generate_audio(genres=genres, character=character,
                 ending=ending, chapter_count=count, voice=voice)
@@ -3513,12 +4028,29 @@ class VideDesktopApp:
         except Exception as exc:
             return _finish_error(exc)
 
+    def _chapter_readonly_text(self, chapter_number):
+        chapter = next((item for item in self.controller.chapters
+                        if int(item.get("chapter_index", -1)) == int(chapter_number)), None)
+        return str(chapter.get("script_text") or "").strip() if chapter else ""
+
     def _chapter_selector_changed(self, value):
         match = re.search(r"Chương\s+(\d+)", str(value))
         if not match:
             return False
+        chapter_number = int(match.group(1))
+        if getattr(self, "_batch_running", False):
+            # Browsing during generation must not mutate the controller state
+            # owned by the worker thread (especially its in-flight chapter).
+            self._batch_readonly_chapter_number = chapter_number
+            self._batch_readonly_user_selected = True
+            has_script = bool(self._chapter_readonly_text(chapter_number))
+            if hasattr(self, "script_draft_button"):
+                self.script_draft_button.configure(state="normal" if has_script else "disabled")
+            if hasattr(self, "render_selected_button"):
+                self.render_selected_button.configure(state="disabled")
+            return True
         try:
-            self.controller.select_chapter(int(match.group(1)))
+            self.controller.select_chapter(chapter_number)
         except (ValueError, IndexError):
             return False
         self._refresh_chapter_selector()
@@ -3531,11 +4063,85 @@ class VideDesktopApp:
             count = int(self.controller.chapter_count)
         if count < 1:
             count = 1
-        self.controller.chapter_count = count
+        self.controller.save_project_setting("chapter_count", count)
         return count
+
+    def _reset_stop_ui(self, status_text: str = "Đã dừng.", *, force_status: bool = False):
+        stop_event = getattr(self.controller, "_stop_chapter_batch", None)
+        if stop_event is not None and hasattr(stop_event, "clear"):
+            stop_event.clear()
+        self._batch_running = False
+        if hasattr(self, "stop_batch_button"):
+            self.stop_batch_button.configure(state="disabled")
+            if hasattr(self.stop_batch_button, "pack_forget"):
+                self.stop_batch_button.pack_forget()
+        if hasattr(self, "batch_progress_bar"):
+            self.batch_progress_bar.set(0)
+        if hasattr(self, "batch_status_label"):
+            current = ""
+            try:
+                current = str(self.batch_status_label.cget("text") or "")
+            except Exception:
+                current = ""
+            if force_status or "đang chờ chương hiện tại hoàn tất" in current.casefold():
+                self.batch_status_label.configure(text=status_text)
+
+    @staticmethod
+    def _normalize_segmented_choice(value: Any, mapping: dict[str, str], default: str) -> str:
+        raw = str(value or "").strip()
+        if raw in mapping.values():
+            return raw
+        return mapping.get(raw.casefold(), default)
+
+    @staticmethod
+    def _paint_segmented_button(widget: Any, value: str) -> None:
+        if widget is None:
+            return
+        if hasattr(widget, "set"):
+            widget.set(value)
+        buttons = getattr(widget, "_buttons_dict", None)
+        if isinstance(buttons, dict) and buttons and hasattr(widget, "cget"):
+            try:
+                selected_color = widget.cget("selected_color")
+                unselected_color = widget.cget("unselected_color")
+            except Exception:
+                return
+            for label, btn in buttons.items():
+                try:
+                    btn.configure(fg_color=selected_color if label == value else unselected_color)
+                except Exception:
+                    pass
+
+    def _sync_story_segmented_buttons(self):
+        char_map = {
+            "nam": "Nam",
+            "male": "Nam",
+            "nữ": "Nữ",
+            "nu": "Nữ",
+            "female": "Nữ",
+        }
+        ending_map = {
+            "bad ending": "Bad Ending",
+            "bad_ending": "Bad Ending",
+            "open ending": "Open Ending",
+            "open_ending": "Open Ending",
+            "good ending": "Good Ending",
+            "good_ending": "Good Ending",
+        }
+        char_value = self._normalize_segmented_choice(self.controller.main_character, char_map, "Nam")
+        ending_value = self._normalize_segmented_choice(self.controller.ending, ending_map, "Good Ending")
+        self.controller.main_character = char_value
+        self.controller.ending = ending_value
+        if hasattr(self, "character"):
+            self.character.set(char_value)
+        self._paint_segmented_button(getattr(self, "character_segmented", None), char_value)
+        if hasattr(self, "ending"):
+            self.ending.set(ending_value)
+        self._paint_segmented_button(getattr(self, "ending_segmented", None), ending_value)
 
     def _create_new_project(self):
         from tkinter import messagebox, simpledialog
+        self._flush_project_idea()
         project_id = simpledialog.askstring("Dự án mới", "Mã/tên dự án mới:", parent=self.root)
         if project_id is None:
             return False
@@ -3544,7 +4150,16 @@ class VideDesktopApp:
         except (ValueError, FileExistsError) as exc:
             messagebox.showerror("Không thể tạo dự án", str(exc), parent=self.root)
             return False
-        self.controller.chapter_count = int(self.chapter.get().strip()) if hasattr(self, "chapter") else self.controller.chapter_count
+        self.controller.save_project_setting("chapter_count", self.chapter.get().strip() if hasattr(self, "chapter") else self.controller.chapter_count)
+        self._sync_story_segmented_buttons()
+        if hasattr(self, "chapter"):
+            self.chapter.delete(0, "end")
+            self.chapter.insert(0, str(self.controller.chapter_count))
+        if hasattr(self, "narrative_style_var"):
+            self.narrative_style_var.set('Ngôi thứ 3 (Mặc định)')
+        if hasattr(self, "audio_role_mode_var"):
+            self.audio_role_mode_var.set("Phân vai (nhiều giọng)")
+        self.controller._persist_script_draft()
         self._refresh_chapter_selector()
         if hasattr(self, "script_draft_button"):
             self.script_draft_button.configure(state="disabled")
@@ -3557,9 +4172,13 @@ class VideDesktopApp:
     def _refresh_chapter_selector_from_count(self):
         self._configured_chapter_count()
         self._refresh_chapter_selector()
+        has_script = self.controller._chapter_has_generated_content(
+            {"script_text": self.controller.generated_script_text}
+        )
         if hasattr(self, "render_selected_button"):
-            has_script = bool(self.controller.generated_script_text.strip())
             self.render_selected_button.configure(state="normal" if has_script else "disabled")
+        if hasattr(self, "script_draft_button"):
+            self.script_draft_button.configure(state="normal" if has_script else "disabled")
         if hasattr(self, "multi_select_button"):
             self.multi_select_button.configure(text=f"Chọn nhiều ({len(self.controller.selected_multi_chapter_indices)})")
         return True
@@ -3580,9 +4199,11 @@ class VideDesktopApp:
                 text=f"Chọn nhiều ({len(self.controller.selected_multi_chapter_indices)})")
         selected_item = next((item for item in chapter_items
                               if item["chapter_index"] == getattr(self.controller, "selected_chapter_number", 1)), None)
+        has_script = bool(selected_item and self.controller._chapter_has_generated_content(selected_item["chapter"]))
         if hasattr(self, "render_selected_button"):
-            enabled = bool(selected_item and selected_item["chapter"].get("script_text"))
-            self.render_selected_button.configure(state="normal" if enabled else "disabled")
+            self.render_selected_button.configure(state="normal" if has_script else "disabled")
+        if hasattr(self, "script_draft_button"):
+            self.script_draft_button.configure(state="normal" if has_script else "disabled")
 
     def _open_legacy_draft_folder(self):
         from tkinter import filedialog, simpledialog, messagebox
@@ -3684,6 +4305,8 @@ class VideDesktopApp:
             return {"ok": False, "error": str(exc)}
 
     def _edit_selected_chapter(self):
+        if getattr(self, "_batch_running", False):
+            return False
         if not self.controller.generated_script_text:
             return False
         modal = self._show_script_draft(editable=True)
@@ -3793,6 +4416,241 @@ class VideDesktopApp:
             return {"ok": False, "cancelled": True}
         return self._render_chapter_indices(chosen)
 
+    def _generate_all_scripts(self):
+        root = getattr(self, "root", None)
+        if getattr(self, "_batch_running", False):
+            return {"ok": False, "error": "Một batch đang chạy."}
+        if root is None or not hasattr(root, "after"):
+            return {"ok": False, "error": "Cần giao diện để chạy batch kịch bản."}
+
+        self._flush_project_idea()
+        try:
+            total = self._configured_chapter_count()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        self.controller.chapter_count = total
+        self.controller.main_character = self.character.get() if hasattr(self, "character") else self.controller.main_character
+        self.controller.ending = self.ending.get() if hasattr(self, "ending") else self.controller.ending
+        self.controller.voice_gender = self.voice.get() if hasattr(self, "voice") else self.controller.voice_gender
+        if hasattr(self, "narrative_style_var"):
+            self.controller.narrative_style = "first_person_healing" if "Ngôi thứ 1" in str(self.narrative_style_var.get()) else "third_person"
+        if hasattr(self, "outline_agent_var"):
+            self.controller.outline_agent_enabled = bool(self.outline_agent_var.get())
+            self.controller.context_agent_enabled = bool(self.context_agent_var.get())
+            self.controller.psychology_agent_enabled = bool(self.psychology_agent_var.get())
+            self.controller.consistency_agent_enabled = bool(self.consistency_agent_var.get())
+            self.controller.summary_agent_enabled = bool(self.summary_agent_var.get())
+        if hasattr(self, "model_type_var") and self.model_type_var is not None:
+            self.controller.model_type = self.model_type_var.get()
+        if self.controller.model_type == "third_party_gateway" and getattr(self, "secret_ref", None) is not None:
+            if self.gateway_account_var.get() != self.controller.gateway_account_name:
+                self.controller.save_gateway_account(self.gateway_account_var.get())
+            self.controller.set_model("third_party_gateway", url=self.url.get(), model=self.model_name.get(),
+                                      secret_ref=self.secret_ref.get() or self.controller.gateway_secret_ref)
+        if hasattr(self, "tts_mode"):
+            self.controller.tts_mode = {"VieNeu-TTS (Local API)": "vieneu", "gTTS (qua Internet)": "gtts",
+                                        "Endpoint riêng /audio/speech": "custom"}.get(self.tts_mode.get(), self.controller.tts_mode)
+        if hasattr(self, "tts_url_entry"):
+            self.controller.tts_url = self.tts_url_entry.get().strip() or self.controller.tts_url
+        if hasattr(self, "vieneu_preset_var"):
+            self.controller.vieneu_preset = "" if self.vieneu_preset_var.get() == "Không hậu kỳ" else self.vieneu_preset_var.get()
+        if hasattr(self, "vieneu_voice_menus"):
+            self.controller.vieneu_voice_map = {key: pair[0].get() for key, pair in self.vieneu_voice_menus.items()}
+
+        genres = list(self.controller.genres)
+        character = self.controller.main_character
+        ending = self.controller.ending
+        voice = self.controller.voice_gender
+        resume = (
+            (bool(self.resume_script_var.get()) if hasattr(self, "resume_script_var") else False)
+            or (bool(self.skip_rendered_var.get()) if hasattr(self, "skip_rendered_var") else False)
+        )
+        self.controller._stop_chapter_batch.clear()
+        self._batch_readonly_chapter_number = None
+        self._batch_readonly_user_selected = False
+        self.controller._llm_cancel_event = threading.Event()
+        self.controller.llm_progress_callback = self._llm_progress_ui_callback(root)
+        self.controller.log_callback = lambda level, message: root.after(
+            0, lambda lv=level, text=message: self._log(lv, text) if hasattr(self, "_log") else None
+        )
+        self.controller.progress_callback = lambda _stage, _status, progress: root.after(
+            0, lambda value=progress: self.tts_progress_bar.set(value)
+            if hasattr(self, "tts_progress_bar") else None
+        )
+        self._batch_running = True
+        self.batch_progress_frame.pack(fill="x", padx=10, pady=(0, 8))
+        self.batch_progress_bar.set(0)
+        self.batch_status_label.configure(text=f"Đang chuẩn bị tạo 1/{total}…", text_color=self.colors["muted"])
+        self.stop_batch_button.configure(state="normal")
+        if hasattr(self.stop_batch_button, "pack"):
+            self.stop_batch_button.pack(side="right", padx=(8, 0))
+        if hasattr(self, "generate_all_scripts_button"):
+            self.generate_all_scripts_button.configure(state="disabled")
+        if hasattr(self, "run_test_button"):
+            self.run_test_button.configure(state="disabled")
+        # Keep read-only navigation available while generation runs; only actions
+        # that can mutate or launch work remain disabled.
+        for name in ("render_all_chapters_button", "render_selected_button",
+                     "multi_select_button", "edit_selected_chapter_button",
+                     "create_new_project_button"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.configure(state="disabled")
+        if hasattr(self, "chapter_selector"):
+            self.chapter_selector.configure(state="normal")
+
+        def chapter_started_on_ui(item):
+            number = int(item["chapter_index"])
+            if not getattr(self, "_batch_readonly_user_selected", False):
+                self._batch_readonly_chapter_number = number
+            model = (self.controller.official_model if self.controller.model_type == "official"
+                     else self.controller.gateway_model)
+            effort = self.controller.llm_effort or "Mặc định"
+            self.controller.script_step_status = "Đang chạy"
+            self.controller.tts_step_status = "Chờ bước 1"
+            self.controller.llm_progress_callback = self._llm_progress_ui_callback(root, effort=effort)
+            if hasattr(self, "script_step_label"):
+                self.script_step_label.configure(
+                    text=f"Bước 1: Viết kịch bản (LLM) · Chương {number}/{total} · Đang chạy"
+                )
+            if hasattr(self, "llm_progress_label"):
+                self.llm_progress_label.configure(
+                    text=f"Đang chuẩn bị · {model} · {effort} · đã chờ 0s · 0 ký tự nhận · SSE False"
+                )
+            self.controller.llm_progress = {
+                "substep": "Đang chuẩn bị", "model": model, "elapsed_seconds": 0,
+                "received_characters": 0, "streaming": False,
+            }
+            if hasattr(self, "tts_step_label"):
+                self.tts_step_label.configure(
+                    text="Bước 2: Tạo voice (TTS) · Không chạy ở chế độ chỉ viết kịch bản"
+                )
+
+        def completed_on_ui(item):
+            number = int(item["chapter_index"])
+            elapsed = float(item["elapsed_seconds"])
+            if hasattr(self, "script_step_label"):
+                self.script_step_label.configure(
+                    text=f"Bước 1: Viết kịch bản (LLM) · Chương {number}/{total} · Hoàn tất"
+                )
+            if hasattr(self, "tts_step_label"):
+                self.tts_step_label.configure(
+                    text="Bước 2: Tạo voice (TTS) · Không chạy ở chế độ chỉ viết kịch bản"
+                )
+            # run_script_step has already selected and persisted this chapter.
+            # Refresh selector widgets without writing controller state while the
+            # worker continues post-write guidance for the same chapter.
+            chapter_items = self.controller.chapter_selector_items(total)
+            labels = [f"Chương {entry['chapter_index']} · {entry['status']}" for entry in chapter_items]
+            self.chapter_selector.configure(values=labels)
+            selected_for_preview = getattr(self, "_batch_readonly_chapter_number", None)
+            selector_number = selected_for_preview or number
+            selector_item = next((entry for entry in chapter_items
+                                  if entry["chapter_index"] == selector_number), None)
+            selector_status = selector_item["status"] if selector_item else "Chưa tạo"
+            self.chapter_selector_var.set(f"Chương {selector_number} · {selector_status}")
+            has_selected_script = bool(
+                selector_item and self.controller._chapter_has_generated_content(selector_item["chapter"])
+            )
+            if hasattr(self, "script_draft_button"):
+                self.script_draft_button.configure(state="normal" if has_selected_script else "disabled")
+            if hasattr(self, "render_selected_button"):
+                self.render_selected_button.configure(state="disabled")
+            if hasattr(self, "config_test_status"):
+                self.config_test_status.configure(text=f"Đã tạo Chương {number}; bản thảo đã lưu.", text_color="#36a269")
+            if hasattr(self, "_log"):
+                self._log("INFO", f"Tạo kịch bản Chương {number} · {item['char_count']} ký tự · {elapsed:.1f}s")
+            self.batch_progress_bar.set(number / max(1, total))
+            self.batch_status_label.configure(text=f"Đã tạo Chương {number}/{total}; chuẩn bị chương tiếp theo…")
+
+        def finish_ui(result=None, error=None):
+            try:
+                if error:
+                    if hasattr(self, "script_step_label"):
+                        self.script_step_label.configure(text="Bước 1: Viết kịch bản (LLM) · Thất bại")
+                    if hasattr(self, "tts_step_label"):
+                        self.tts_step_label.configure(
+                            text="Bước 2: Tạo voice (TTS) · Không chạy ở chế độ chỉ viết kịch bản"
+                        )
+                    if hasattr(self, "_log"):
+                        self._log("ERROR", str(error))
+                    self.batch_status_label.configure(text=str(error), text_color="#d34b52")
+                    if hasattr(self, "config_test_status"):
+                        self.config_test_status.configure(text=str(error), text_color="#d34b52")
+                elif result is not None:
+                    if hasattr(self, "script_step_label"):
+                        final_state = "Đã dừng" if result.get("stopped") else "Hoàn tất"
+                        self.script_step_label.configure(
+                            text=f"Bước 1: Viết kịch bản (LLM) · {final_state}"
+                        )
+                    if hasattr(self, "tts_step_label"):
+                        self.tts_step_label.configure(
+                            text="Bước 2: Tạo voice (TTS) · Không chạy ở chế độ chỉ viết kịch bản"
+                        )
+                    if result.get("stopped"):
+                        status = f"Đã dừng sau khi lưu {len(result['chapters'])} chương."
+                    else:
+                        status = f"Hoàn tất tạo kịch bản: {len(result['chapters'])} chương đã lưu; hãy đọc duyệt bản thảo."
+                    self.batch_status_label.configure(text=status, text_color="#b87919" if result.get("stopped") else "#36a269")
+                    if hasattr(self, "config_test_status"):
+                        self.config_test_status.configure(text=status, text_color="#b87919" if result.get("stopped") else "#36a269")
+                    if hasattr(self, "_log"):
+                        self._log("WARN" if result.get("stopped") else "INFO", status)
+            finally:
+                self.controller._llm_cancel_event = None
+                self._reset_stop_ui("Đã dừng.", force_status=False)
+                self._batch_readonly_chapter_number = None
+                self._refresh_chapter_selector()
+                if hasattr(self, "run_test_button"):
+                    self.run_test_button.configure(state="normal", text="Chạy thử · Bước 1")
+                if hasattr(self, "generate_all_scripts_button"):
+                    self.generate_all_scripts_button.configure(state="normal")
+                for name in ("render_all_chapters_button", "multi_select_button",
+                             "edit_selected_chapter_button", "create_new_project_button"):
+                    widget = getattr(self, name, None)
+                    if widget is not None:
+                        widget.configure(state="normal")
+                if hasattr(self, "chapter_selector"):
+                    self.chapter_selector.configure(state="normal")
+
+        def worker():
+            try:
+                def on_chapter_started(item):
+                    callback_done = threading.Event()
+
+                    def apply_started(started=dict(item)):
+                        try:
+                            chapter_started_on_ui(started)
+                        finally:
+                            callback_done.set()
+
+                    root.after(0, apply_started)
+                    callback_done.wait()
+
+                def on_chapter_completed(item):
+                    callback_done = threading.Event()
+
+                    def apply_completed(completed=dict(item)):
+                        try:
+                            completed_on_ui(completed)
+                        finally:
+                            callback_done.set()
+
+                    root.after(0, apply_completed)
+                    callback_done.wait()
+
+                result = self.controller.run_script_batch(
+                    chapter_count=total, genres=genres, character=character, ending=ending, voice=voice,
+                    resume=resume, chapter_completed_callback=on_chapter_completed,
+                    chapter_started_callback=on_chapter_started,
+                )
+                root.after(0, lambda value=result: finish_ui(result=value))
+            except Exception as exc:
+                root.after(0, lambda error=exc: finish_ui(error=error))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True, "mode": "async_started"}
+
     def _request_batch_stop(self):
         if getattr(self, "_batch_running", False):
             self.controller.request_stop_after_current_chapter()
@@ -3815,11 +4673,16 @@ class VideDesktopApp:
 
         if getattr(self, "_batch_running", False):
             return {"ok": False, "error": "Một batch render đang chạy."}
+        stop_event = getattr(self.controller, "_stop_chapter_batch", None)
+        if stop_event is not None and hasattr(stop_event, "clear"):
+            stop_event.clear()
         self._batch_running = True
         self.batch_progress_frame.pack(fill="x", padx=10, pady=(0, 8))
         self.batch_progress_bar.set(0)
         self.batch_status_label.configure(text="Đang chuẩn bị…")
         self.stop_batch_button.configure(state="normal")
+        if hasattr(self.stop_batch_button, "pack"):
+            self.stop_batch_button.pack(side="right", padx=(8, 0))
         if hasattr(self, "render_selected_button"):
             self.render_selected_button.configure(state="disabled")
 
@@ -3829,53 +4692,101 @@ class VideDesktopApp:
             skipped = int(event.get("skipped", 0))
             errors = int(event.get("errors", 0))
             position = int(event.get("position", 0))
+            chapter_no = event.get("chapter_index")
+            char_count = event.get("char_count")
+            elapsed = event.get("elapsed_seconds")
+            err = event.get("error")
             state = event.get("state")
             if state == "running":
-                status = (f"Đang render: Chương {event['chapter_index']} / {total} "
+                status = (f"Đang render: Chương {chapter_no} / {total} "
                           f"(Đã xong: {completed} · Bỏ qua: {skipped} · Lỗi: {errors})")
+                log_level = "INFO"
+                log_msg = f"Bắt đầu render Chương {chapter_no}" + (f" ({char_count} ký tự)" if char_count is not None else "") + f" · lượt {position}/{total}"
             elif state == "skipped":
-                status = (f"Bỏ qua Chương {event['chapter_index']} / {total} "
+                status = (f"Bỏ qua Chương {chapter_no} / {total} "
                           f"(Đã xong: {completed} · Bỏ qua: {skipped} · Lỗi: {errors})")
+                log_level = "INFO"
+                reason = event.get("skip_reason") or "đã render trước đó"
+                log_msg = f"Bỏ qua Chương {chapter_no} ({reason})"
             else:
                 status = (f"Xong lượt {position} / {total} "
                           f"(Đã xong: {completed} · Bỏ qua: {skipped} · Lỗi: {errors})")
+                if err:
+                    log_level = "ERROR"
+                    log_msg = f"Render Chương {chapter_no} thất bại" + (f" sau {elapsed:.1f}s" if elapsed is not None else "") + f": {err}"
+                else:
+                    log_level = "INFO"
+                    extra = []
+                    if char_count is not None:
+                        extra.append(f"{char_count} ký tự")
+                    if elapsed is not None:
+                        extra.append(f"{elapsed:.1f}s")
+                    suffix = f" ({' · '.join(extra)})" if extra else ""
+                    log_msg = f"Hoàn tất render Chương {chapter_no}{suffix}"
             fraction = min(1.0, (position / total) if state != "running" else max(0, position - 1) / total)
-            root.after(0, lambda p=fraction, text=status: (
-                self.batch_progress_bar.set(p), self.batch_status_label.configure(text=text)))
+            def _apply_progress(p=fraction, text=status, lv=log_level, msg=log_msg, st=state):
+                self.batch_progress_bar.set(p)
+                self.batch_status_label.configure(text=text)
+                if hasattr(self, "_log"):
+                    self._log(lv, msg)
+                if st in {"complete", "stopped", "skipped"}:
+                    self._refresh_chapter_selector()
+            root.after(0, _apply_progress)
 
         def worker():
             try:
                 result = self.controller.render_chapters(indices, combine=combine, skip_rendered=skip_rendered,
                                                          progress_callback=update_progress)
                 def finish():
-                    if result.get("stopped"):
-                        status, color = "Đã dừng sau chương hiện tại.", "#b87919"
-                    elif result.get("errors"):
-                        status, color = f"Hoàn tất một phần: {len(result['chapters'])} đã xong, {len(result['errors'])} lỗi.", "#d34b52"
-                    else:
-                        status, color = (f"Hoàn tất: {len(result['chapters'])} đã xong · "
-                                         f"{len(result.get('skipped', []))} bỏ qua · 0 lỗi."), "#36a269"
-                    if result.get("combined_audio_path"):
-                        status += f" File ghép: {Path(result['combined_audio_path']).name}"
-                    self.batch_status_label.configure(text=status, text_color=color)
-                    self.batch_progress_bar.set(1 if not result.get("stopped") else self.batch_progress_bar.get())
-                    self.stop_batch_button.configure(state="disabled")
-                    self._batch_running = False
-                    self._refresh_chapter_selector()
+                    status = "Đã dừng."
+                    color = "#b87919"
+                    try:
+                        if result.get("stopped"):
+                            status, color = "Đã dừng.", "#b87919"
+                        elif result.get("errors"):
+                            status, color = f"Hoàn tất một phần: {len(result['chapters'])} đã xong, {len(result['errors'])} lỗi.", "#d34b52"
+                        else:
+                            status, color = (f"Hoàn tất: {len(result['chapters'])} đã xong · "
+                                             f"{len(result.get('skipped', []))} bỏ qua · 0 lỗi."), "#36a269"
+                        if result.get("combined_audio_path"):
+                            status += f" File ghép: {Path(result['combined_audio_path']).name}"
+                        if hasattr(self, "_log"):
+                            self._log("WARN" if result.get("errors") else "INFO", status)
+                    finally:
+                        self._reset_stop_ui(status, force_status=True)
+                        self.batch_status_label.configure(text=status, text_color=color)
+                        if not result.get("stopped") and not result.get("errors"):
+                            self.batch_progress_bar.set(1)
+                        else:
+                            self.batch_progress_bar.set(0)
+                        self._refresh_chapter_selector()
+                        if hasattr(self, "run_test_button"):
+                            self.run_test_button.configure(state="normal", text="Chạy thử · Bước 1")
                 root.after(0, finish)
             except Exception as exc:
                 def finish_error(error=str(exc)):
-                    self.batch_status_label.configure(text=error, text_color="#d34b52")
-                    self.stop_batch_button.configure(state="disabled")
-                    self._batch_running = False
-                    if hasattr(self, "render_selected_button"):
+                    try:
+                        if hasattr(self, "_log"):
+                            self._log("ERROR", f"Batch render thất bại: {error}")
+                    finally:
+                        self._reset_stop_ui(error, force_status=True)
+                        self.batch_status_label.configure(text=error, text_color="#d34b52")
+                        self.batch_progress_bar.set(0)
                         self._refresh_chapter_selector()
+                        if hasattr(self, "run_test_button"):
+                            self.run_test_button.configure(state="normal", text="Chạy thử · Bước 1")
                 root.after(0, finish_error)
         threading.Thread(target=worker, daemon=True).start()
         return {"ok": True, "mode": "async_started"}
 
     def _show_script_draft(self, editable=False):
-        text = self.controller.generated_script_text.strip()
+        if getattr(self, "_batch_running", False):
+            if editable:
+                return False
+            chapter_number = getattr(self, "_batch_readonly_chapter_number", None)
+            text = self._chapter_readonly_text(chapter_number) if chapter_number is not None else ""
+        else:
+            text = self.controller.generated_script_text.strip()
         if not text:
             return False
         modal = ctk.CTkToplevel(self.root)

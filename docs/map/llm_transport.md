@@ -13,8 +13,8 @@ Quay lại [CODEBASE_MAP.md](../CODEBASE_MAP.md). Chỉ đọc lát cắt dòng 
 - `format_empty_response_message`: cảnh báo rõ khi model ăn hết token vào suy luận (`finish_reason=length`, `reasoning_len > 0`, `content_len == 0`).
 
 ## 3. Transport split timeout & đọc hủy được (L225–L368)
-- `_open_request`: tạo `SplitHTTPConnection`/`SplitHTTPSConnection` (timeout riêng cho connect và socket read); khi `urlopen` bị patch thì tôn trọng test double.
-- `_response_chunks`, `read_response`: poll 1s để kiểm tra `cancel_event` và tính `idle read_timeout`.
+- `_open_request`: tạo `SplitHTTPConnection`/`SplitHTTPSConnection` (timeout riêng cho connect và socket read, áp lại read timeout sau handshake); khi `urlopen` bị patch thì tôn trọng test double.
+- `_response_chunks`, `read_response`: poll readability để kiểm tra `cancel_event` và tính `idle read_timeout`; timeout/OSError của buffered reader là terminal và đóng response ngay.
 - `request_json`: **chỉ** retry lỗi connect hoặc HTTP 429; **không** retry sau khi đã nhận headers hoặc `LLMReadTimeout`.
 
 ## 4. SSE streaming & trích text (L371–L776)
