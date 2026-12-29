@@ -381,6 +381,314 @@ def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
                 pass
 
 
+_IMAGE_API_MODES = ("official", "third_party")
+_IMAGE_ASPECT_RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4")
+_OFFICIAL_IMAGE_PROVIDERS = {
+    "openai": "https://api.openai.com/v1",
+    "fal_ai": "https://fal.run",
+    "replicate": "https://api.replicate.com/v1",
+    "gemini_imagen": "https://generativelanguage.googleapis.com/v1beta",
+}
+
+
+def _image_api_config_path(config_path: Path | None = None) -> Path:
+    """Return the standalone image API file, never the LLM/TTS contract file."""
+    source = Path(config_path) if config_path is not None else get_writable_data_dir() / "api_config.json"
+    return source.with_name("image_api_config.json")
+
+
+def _default_image_api_configs() -> dict[str, Any]:
+    return {
+        "active_mode": "official",
+        "official": {
+            "provider": "openai", "base_url": _OFFICIAL_IMAGE_PROVIDERS["openai"],
+            "api_key_ref": "", "model": "", "aspect_ratio": "16:9", "size": "",
+        },
+        "third_party": {
+            "provider": "openai_compatible", "base_url": "",
+            "api_key_ref": "", "model": "", "aspect_ratio": "16:9", "size": "",
+        },
+    }
+
+
+def _normalize_image_api_configs(data: Any) -> dict[str, Any]:
+    result = _default_image_api_configs()
+    if not isinstance(data, dict):
+        return result
+    if data.get("active_mode") in _IMAGE_API_MODES:
+        result["active_mode"] = data["active_mode"]
+    for mode in _IMAGE_API_MODES:
+        saved = data.get(mode)
+        if not isinstance(saved, dict):
+            continue
+        branch = result[mode]
+        for key in ("provider", "base_url", "api_key_ref", "model", "aspect_ratio", "size"):
+            value = saved.get(key)
+            if isinstance(value, str):
+                branch[key] = value.strip()
+        if branch["aspect_ratio"] not in _IMAGE_ASPECT_RATIOS:
+            branch["aspect_ratio"] = "16:9"
+        if mode == "official":
+            if branch["provider"] not in _OFFICIAL_IMAGE_PROVIDERS:
+                branch["provider"] = "openai"
+            branch["base_url"] = _OFFICIAL_IMAGE_PROVIDERS[branch["provider"]]
+        elif branch["provider"] not in {"openai_compatible", "custom_endpoint"}:
+            branch["provider"] = "openai_compatible"
+    return result
+
+
+def _migrate_legacy_image_api_config(target: Path, config_path: Path | None) -> dict[str, Any] | None:
+    """Copy a legacy image provider into the new namespace without changing api_config.json."""
+    source = Path(config_path) if config_path is not None else get_writable_data_dir() / "api_config.json"
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    providers = data.get("providers", []) if isinstance(data, dict) else []
+    legacy = next((
+        item for item in providers
+        if isinstance(item, dict) and item.get("provider_id") == "desktop_image_genai"
+    ), None) if isinstance(providers, list) else None
+    if legacy is None:
+        return None
+    auth = legacy.get("auth", {})
+    secret_ref = str(auth.get("secret_ref", "")).strip() if isinstance(auth, dict) else ""
+    if not _SECRET_REF.fullmatch(secret_ref):
+        secret_ref = ""
+    models = legacy.get("models", [])
+    model = str(models[0].get("model_id", "")) if isinstance(models, list) and models and isinstance(models[0], dict) else ""
+    migrated = _default_image_api_configs()
+    migrated["active_mode"] = "third_party"
+    legacy_url = str(legacy.get("base_url", "")).strip()
+    try:
+        from urllib.parse import urlsplit
+        parsed_legacy_url = urlsplit(legacy_url)
+        if parsed_legacy_url.scheme.lower() not in {"http", "https"} or not parsed_legacy_url.hostname:
+            return None
+        _ = parsed_legacy_url.port
+    except (ValueError, UnicodeError):
+        return None
+    migrated["third_party"].update({
+        "provider": "openai_compatible",
+        "base_url": legacy_url,
+        "api_key_ref": secret_ref,
+        "model": model,
+    })
+    try:
+        with _CONFIG_LOCK:
+            if not target.exists():
+                _atomic_write_json(target, migrated)
+    except OSError:
+        pass
+    return migrated
+
+
+def load_image_api_configs(*, config_path: Path | None = None) -> dict[str, Any]:
+    """Load image profiles and non-destructively migrate any legacy image provider."""
+    target = _image_api_config_path(config_path)
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        migrated = _migrate_legacy_image_api_config(target, config_path)
+        return _normalize_image_api_configs(migrated) if migrated is not None else _default_image_api_configs()
+    except (OSError, ValueError, TypeError):
+        return _default_image_api_configs()
+    return _normalize_image_api_configs(data)
+
+
+def set_active_image_api_mode(mode: str, *, config_path: Path | None = None) -> bool:
+    """Select the independent image API profile without touching LLM/TTS config."""
+    if mode not in _IMAGE_API_MODES:
+        return False
+    target = _image_api_config_path(config_path)
+    with _CONFIG_LOCK:
+        if target.exists():
+            try:
+                data = json.loads(target.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                return False
+        else:
+            data = _migrate_legacy_image_api_config(target, config_path) or _default_image_api_configs()
+        normalized = _normalize_image_api_configs(data)
+        normalized["active_mode"] = mode
+        try:
+            _atomic_write_json(target, normalized)
+            return True
+        except OSError:
+            return False
+
+
+def save_image_api_config(
+    mode: str,
+    *,
+    provider: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    aspect_ratio: str,
+    size: str = "",
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Safely save one image API profile in image_api_config.json."""
+    if mode not in _IMAGE_API_MODES:
+        return {"ok": False, "error": "Chế độ API ảnh không hợp lệ."}
+    provider_value = str(provider or "").strip()
+    model_value = str(model or "").strip()
+    ratio_value = str(aspect_ratio or "").strip()
+    if not model_value:
+        return {"ok": False, "error": "Model ảnh không được để trống."}
+    if ratio_value not in _IMAGE_ASPECT_RATIOS:
+        return {"ok": False, "error": "Tỷ lệ ảnh không hợp lệ."}
+    if mode == "official":
+        if provider_value not in _OFFICIAL_IMAGE_PROVIDERS:
+            return {"ok": False, "error": "Provider ảnh chính hãng không được hỗ trợ."}
+        url_value = _OFFICIAL_IMAGE_PROVIDERS[provider_value]
+    else:
+        url_value = str(base_url or "").strip()
+        if provider_value not in {"openai_compatible", "custom_endpoint"}:
+            return {"ok": False, "error": "Kiểu endpoint ảnh bên thứ 3 không hợp lệ."}
+        try:
+            from urllib.parse import urlsplit
+            parsed = urlsplit(url_value)
+            valid_url = parsed.scheme.lower() in {"http", "https"} and bool(parsed.hostname) and not parsed.username and not parsed.password and not parsed.fragment
+            _ = parsed.port
+        except (ValueError, UnicodeError):
+            valid_url = False
+        if not valid_url:
+            return {"ok": False, "error": "Endpoint ảnh cần URL http:// hoặc https:// hợp lệ."}
+    secret_input = str(api_key or "").strip()
+    target = _image_api_config_path(config_path)
+    with _CONFIG_LOCK:
+        if target.exists():
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                return {"ok": False, "error": "Không thể đọc cấu hình ảnh hiện có; dữ liệu cũ được giữ nguyên."}
+        else:
+            loaded = _migrate_legacy_image_api_config(target, config_path) or _default_image_api_configs()
+        data = _normalize_image_api_configs(loaded)
+        previous_ref = data[mode].get("api_key_ref", "")
+        secret_ref = previous_ref
+        if secret_input:
+            if _SECRET_REF.fullmatch(secret_input):
+                secret_ref = secret_input
+            else:
+                secret_ref = _put_credential_in_os_store(secret_input)
+                if not secret_ref:
+                    return {"ok": False, "error": "Không thể lưu API key vào kho bảo mật của hệ điều hành; hãy dùng secret_ref hợp lệ."}
+        if not secret_ref:
+            return {"ok": False, "error": "Nhập API key hoặc secret_ref hợp lệ để lưu."}
+        data["active_mode"] = mode
+        data[mode] = {
+            "provider": provider_value,
+            "base_url": url_value,
+            "api_key_ref": secret_ref,
+            "model": model_value,
+            "aspect_ratio": ratio_value,
+            "size": str(size or "").strip(),
+        }
+        try:
+            _atomic_write_json(target, data)
+        except OSError:
+            return {"ok": False, "error": "Không lưu được cấu hình API ảnh."}
+    return {"ok": True, "path": str(target), "mode": mode, "provider": provider_value}
+
+
+def get_active_image_api_config(*, config_path: Path | None = None) -> dict[str, str]:
+    """Return the active image API profile with its key resolved only in memory."""
+    data = load_image_api_configs(config_path=config_path)
+    mode = data["active_mode"]
+    profile = data[mode]
+    secret_ref = str(profile.get("api_key_ref", ""))
+    return {
+        "mode": mode,
+        "provider": str(profile.get("provider", "")),
+        "base_url": str(profile.get("base_url", "")),
+        "api_key": resolve_secret_ref(secret_ref) or "",
+        "model": str(profile.get("model", "")),
+        "aspect_ratio": str(profile.get("aspect_ratio", "16:9")),
+    }
+
+
+def check_image_api_connection(
+    mode: str,
+    *,
+    provider: str,
+    base_url: str,
+    api_key: str,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """Perform a small authenticated GET without logging or persisting the key."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    if mode not in _IMAGE_API_MODES:
+        return {"ok": False, "error": "Chế độ API ảnh không hợp lệ."}
+    key_value = str(api_key or "").strip()
+    if _SECRET_REF.fullmatch(key_value):
+        key_value = resolve_secret_ref(key_value) or ""
+    url_value = str(base_url or "").strip()
+    if mode == "official":
+        if provider not in _OFFICIAL_IMAGE_PROVIDERS:
+            return {"ok": False, "error": "Provider ảnh chính hãng không được hỗ trợ."}
+        if provider == "gemini_imagen":
+            url_value = _OFFICIAL_IMAGE_PROVIDERS[provider] + "/models"
+        elif provider == "fal_ai":
+            url_value = "https://rest.alpha.fal.ai/models"
+        else:
+            url_value = _OFFICIAL_IMAGE_PROVIDERS[provider].rstrip("/") + "/models"
+    else:
+        if provider not in {"openai_compatible", "custom_endpoint"}:
+            return {"ok": False, "error": "Kiểu endpoint ảnh bên thứ 3 không hợp lệ."}
+        try:
+            parsed = urllib.parse.urlsplit(url_value)
+            valid_url = parsed.scheme.lower() in {"http", "https"} and bool(parsed.hostname) and not parsed.username and not parsed.password and not parsed.fragment
+            _ = parsed.port
+        except (ValueError, UnicodeError):
+            valid_url = False
+        if not valid_url:
+            return {"ok": False, "error": "Endpoint ảnh cần URL http:// hoặc https:// hợp lệ."}
+        if mode == "third_party" and parsed.path.rstrip("/").endswith("/v1/images/generations"):
+            url_value = parsed._replace(path="/v1/models", query="", fragment="").geturl()
+        elif provider == "openai_compatible" and not parsed.path.rstrip("/").endswith(("/models", "/images/generations")):
+            url_value = url_value.rstrip("/") + "/models"
+        elif provider == "custom_endpoint" and not parsed.path.rstrip("/"):
+            return {"ok": False, "error": "Endpoint ảnh tùy chỉnh cần đường dẫn API cụ thể."}
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    }
+    if key_value and provider == "fal_ai":
+        headers["Authorization"] = f"Key {key_value}"
+    elif key_value and provider == "gemini_imagen":
+        headers["x-goog-api-key"] = key_value
+    elif key_value and provider == "replicate":
+        headers["Authorization"] = f"Bearer {key_value}"
+    elif key_value:
+        headers["Authorization"] = f"Bearer {key_value}"
+    request = urllib.request.Request(url_value, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=max(1.0, min(15.0, float(timeout)))) as response:
+            status = int(getattr(response, "status", 200) or 200)
+            if 200 <= status < 400:
+                return {"ok": True, "status": status}
+            return {"ok": False, "error": f"Endpoint ảnh trả về HTTP {status}."}
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", "ignore")[:300]
+        except (OSError, AttributeError):
+            detail = ""
+        if key_value and detail:
+            detail = detail.replace(key_value, "[REDACTED]")
+        detail_suffix = f" Chi tiết: {detail}" if detail else ""
+        if mode == "third_party" and exc.code in {405, 501}:
+            return {"ok": False, "reachable": True, "error": f"Host phản hồi nhưng không chấp nhận GET; chưa xác thực được API key.{detail_suffix}"}
+        return {"ok": False, "error": f"Endpoint ảnh trả về HTTP {exc.code}; chưa xác thực được kết nối.{detail_suffix}"}
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return {"ok": False, "error": "Không kết nối được endpoint ảnh; kiểm tra URL, mạng và API key."}
+
+
 def save_api_provider(provider: dict[str, Any], *, config_path: Path | None = None):
     """Atomically save a provider using a safe ref, migrating pasted secrets to OS keychain."""
     if not isinstance(provider, dict):

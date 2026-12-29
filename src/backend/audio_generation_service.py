@@ -51,6 +51,51 @@ from src.backend.paths import get_writable_data_dir
 _logger = logging.getLogger(__name__)
 
 
+def clean_chapter_transition(prev_text: str, new_text: str) -> str:
+    """Remove a leading chapter heading and exact sentence overlap at a chapter seam."""
+    cleaned = str(new_text or "").strip()
+    lines = cleaned.splitlines()
+    if lines and re.fullmatch(
+        r"\s*(?:#{1,6}\s*)?(?:CHƯƠNG|CHUONG|PHẦN|PHAN|CHAPTER)\s+\d+\s*[:.\-–—]?.*",
+        lines[0], flags=re.IGNORECASE,
+    ):
+        lines.pop(0)
+        cleaned = "\n".join(lines).lstrip()
+
+    def split_sentences(text: str) -> list[str]:
+        return [part.strip() for part in re.split(
+            r"(?<=[.!?…])[\"'”’»]*\s+|\n+", text.strip()
+        ) if part.strip()]
+
+    def normalize(sentence: str) -> str:
+        return re.sub(r"[^\w\s]", "", sentence.casefold(), flags=re.UNICODE)
+
+    previous_sentences = split_sentences(str(prev_text or ""))[-3:]
+    opening_sentences = split_sentences(cleaned)[:2]
+    previous_keys = [normalize(sentence) for sentence in previous_sentences]
+    opening_keys = [normalize(sentence) for sentence in opening_sentences]
+    overlap = 0
+    for size in range(min(len(previous_keys), len(opening_keys), 2), 0, -1):
+        if previous_keys[-size:] == opening_keys[:size] and all(previous_keys[-size:]):
+            overlap = size
+            break
+    if overlap:
+        sentence_matches = list(re.finditer(r"[^.!?…]+[.!?…]+[\"'”’»]*|[^.!?…]+$", cleaned))
+        cut_at = 0
+        removed = 0
+        for match in sentence_matches:
+            if removed >= overlap:
+                break
+            sentence = match.group(0).strip()
+            if normalize(sentence) != opening_keys[removed]:
+                break
+            cut_at = match.end()
+            removed += 1
+        if removed:
+            cleaned = cleaned[cut_at:].lstrip(" \t\r\n\"'“”‘’»")
+    return cleaned
+
+
 def _parse_memory_updates(review_text: Any, *, chapter_index: int) -> dict[str, Any] | None:
     try:
         review = json.loads(review_text) if isinstance(review_text, str) else {}
@@ -585,10 +630,20 @@ def _split_tts_chunks(text: str, *, max_characters: int = 1100) -> list[str]:
 
 def _apply_audio_postprocess(path: Path, preset: str, *, timeout: float = 120) -> Path:
     """Apply the shared FFmpeg audio preset; fail loudly instead of returning raw audio."""
+    warm_filter = (
+        "equalizer=f=180:t=q:w=1:g=4,equalizer=f=3500:t=q:w=1.5:g=-2,"
+        "acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120,"
+        "loudnorm=I=-16:TP=-1.5:LRA=11"
+    )
+    dark_filter = (
+        "equalizer=f=130:t=q:w=1:g=4.5,treble=g=-5:f=4000,"
+        "aecho=0.8:0.7:45:0.12,atempo=0.95,loudnorm=I=-16:TP=-1.5:LRA=11"
+    )
     filters = {
-        # Broad, audible tonal changes (not merely subtle EQ nudges).
-        "warm_story": "highpass=f=70,equalizer=f=180:t=q:w=1:g=4,equalizer=f=3200:t=q:w=0.8:g=2,acompressor=threshold=-20dB:ratio=2:attack=20:release=250",
-        "dark_thriller": "highpass=f=90,equalizer=f=220:t=q:w=1:g=-5,lowpass=f=4200,acompressor=threshold=-24dB:ratio=3:attack=10:release=300",
+        "warm": warm_filter,
+        "warm_story": warm_filter,
+        "dark": dark_filter,
+        "dark_thriller": dark_filter,
     }
     if not preset:
         return _ensure_audio_file(path)
@@ -841,8 +896,10 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
                 + json.dumps(hard_facts, ensure_ascii=False)
                 + "\nTÓM TẮT CHI TIẾT 2–3 CHƯƠNG GẦN NHẤT (không dùng lịch sử thô cũ):\n"
                 + json.dumps(recent_summaries, ensure_ascii=False)
-                + f"\nHOOK/ĐOẠN KẾT CHƯƠNG {chapter_index - 1} — điểm nối trực tiếp bắt buộc:\n{previous_hook}\n"
-                f"Câu mở đầu Chương {chapter_index} nối từ trạng thái ngay sau hook; không tua lại cảnh đã khép.\n"
+                + f"\nNGỮ CẢNH THAM KHẢO — đoạn cuối Chương {chapter_index - 1} (chỉ dùng để bám mạch, không chép lại):\n{previous_hook}\n"
+                f"RÀNG BUỘC NỐI CHƯƠNG: tuyệt đối không viết tiêu đề chương (CHƯƠNG X / Phần X / Chapter X); "
+                "không tóm tắt hoặc lặp lại bất kỳ câu nào ở cuối chương trước, kể cả lời thoại hay mốc thời gian. "
+                f"Mở đầu trực tiếp bằng diễn biến/hành động kế tiếp của Chương {chapter_index}, ngay sau đoạn tham khảo.\n"
             )
         is_final_chapter = chapter_index >= total_chapters
         chapter_role_rules = ""
@@ -1085,6 +1142,8 @@ def generate_audio_preview(config: dict[str, Any], request: dict[str, Any], *,
                     )) from None
 
             text = sanitize_tts_text(call_llm(prompt, "Viết chương"))
+            if chapter_index >= 2:
+                text = clean_chapter_transition(previous_hook, text)
             if not text:
                 raise ValueError("API LLM không trả về văn bản hợp lệ.")
             if step == "script":

@@ -13,7 +13,7 @@ from src.backend.contract_service import (
     validate_json_text,
     validate_payload_against_contract,
 )
-from src.backend.paths import get_bundle_root, get_writable_data_dir, resolve_resource
+from src.backend.paths import get_bundle_root, get_save_root, get_writable_data_dir, resolve_resource
 from src.backend.project_service import STANDARD_THRESHOLDS, load_workflow_summary
 from src.backend.no_code_service import (
     SCREEN_LABELS,
@@ -40,6 +40,7 @@ __all__ = [
     "dispatch_assistant_message",
     "get_assistant_mount",
     "get_bundle_root",
+    "get_save_root",
     "get_writable_data_dir",
     "load_contract_schemas",
     "load_workflow_summary",

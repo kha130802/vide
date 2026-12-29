@@ -147,6 +147,7 @@ def generate_image_from_story(*, provider: dict[str, Any], model: str, script: s
         url = _join_endpoint(base, route)
         payload_data = {"model": model, "prompt": image_prompt, "size": "1024x1024", "response_format": "b64_json"}
         headers = {"Authorization": "Bearer " + str(secret).strip(), "Content-Type": "application/json"}
+    headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     payload = json.dumps(payload_data).encode("utf-8")
     request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     try:

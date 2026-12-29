@@ -42,6 +42,13 @@ def _try_writable_dir(target: Path) -> bool:
         return False
 
 
+def get_save_root() -> Path:
+    """Return the user-facing export mirror root for source or frozen runs."""
+    if getattr(sys, "frozen", False):
+        return get_writable_data_dir() / "save"
+    return get_source_root() / "save"
+
+
 def get_writable_data_dir(app_name: str = "vide_desktop") -> Path:
     """Return a writable directory, falling back across safe locations on PermissionError."""
     candidates: list[Path] = []

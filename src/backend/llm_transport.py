@@ -51,7 +51,11 @@ class LLMHTTPError(RuntimeError):
     def __init__(self, code: int, body: str = "") -> None:
         self.code = code
         self.body = body[:500]
-        super().__init__(f"HTTP {code}")
+        detail = redact_secrets(body, max_length=200) if body else ""
+        message = f"HTTP {code}"
+        if detail:
+            message += f" - {detail}"
+        super().__init__(message)
 
 
 class LLMEmptyResponse(RuntimeError):
@@ -394,8 +398,9 @@ def request_json(url: str, payload: dict[str, Any], headers: dict[str, str], *,
                  retries: int = 1) -> dict[str, Any]:
     """Send a JSON request. Retry only connect-time errors or HTTP 429."""
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", **headers}
     for attempt in range(max(0, int(retries)) + 1):
-        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        request = urllib.request.Request(url, data=body, headers=request_headers, method="POST")
         response_received = False
         try:
             with _open_request(request, connect_timeout=connect_timeout,
@@ -546,7 +551,7 @@ def request_text(url: str, payload: dict[str, Any], headers: dict[str, str], *,
                  retries: int = 1) -> tuple[str, bool]:
     """Return (text, used_streaming); falls back once when SSE is unavailable."""
     request_payload = dict(payload)
-    request_headers = dict(headers)
+    request_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", **headers}
     if not stream:
         response = request_json(url, request_payload, request_headers,
                                 connect_timeout=connect_timeout, read_timeout=read_timeout,

@@ -274,9 +274,20 @@ def synthesize(text: str, output_path: str | Path, *, base_url: str = DEFAULT_BA
         if proc.returncode or not merged_path.exists() or not merged_path.stat().st_size: raise RuntimeError("ffmpeg không thể ghép các đoạn VieNeu-TTS.")
         # Keep the provider-level public API functional for direct callers. The
         # desktop pipeline passes an empty preset and applies one shared pass later.
+        warm_filter = (
+            "equalizer=f=180:t=q:w=1:g=4,equalizer=f=3500:t=q:w=1.5:g=-2,"
+            "acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120,"
+            "loudnorm=I=-16:TP=-1.5:LRA=11"
+        )
+        dark_filter = (
+            "equalizer=f=130:t=q:w=1:g=4.5,treble=g=-5:f=4000,"
+            "aecho=0.8:0.7:45:0.12,atempo=0.95,loudnorm=I=-16:TP=-1.5:LRA=11"
+        )
         provider_filters = {
-            "warm_story": "highpass=f=70,equalizer=f=180:t=q:w=1:g=4,equalizer=f=3200:t=q:w=0.8:g=2,acompressor=threshold=-20dB:ratio=2:attack=20:release=250",
-            "dark_thriller": "highpass=f=90,equalizer=f=220:t=q:w=1:g=-5,lowpass=f=4200,acompressor=threshold=-24dB:ratio=3:attack=10:release=300",
+            "warm": warm_filter,
+            "warm_story": warm_filter,
+            "dark": dark_filter,
+            "dark_thriller": dark_filter,
         }
         if postprocess_preset in {None, "", "Không hậu kỳ"}:
             postprocess_preset = ""

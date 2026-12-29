@@ -332,7 +332,17 @@ def test_three_chapter_prompt_assigns_distinct_roles_to_chapters_one_and_two(mon
     assert "CHƯƠNG 1: khởi đầu và thông báo" in prompts[0]
     chapter_two_prompt = next(prompt for prompt in prompts if "Viết hoàn chỉnh CHƯƠNG 2" in prompt)
     assert "CHƯƠNG 2: bước ngoặt và rời đi" in chapter_two_prompt
-    assert "Câu mở đầu Chương 2 phải nối trực tiếp" in chapter_two_prompt
+    assert "RÀNG BUỘC NỐI CHƯƠNG" in chapter_two_prompt
+    assert "không viết tiêu đề chương" in chapter_two_prompt
+    assert "không tóm tắt hoặc lặp lại bất kỳ câu nào" in chapter_two_prompt
+
+
+def test_clean_chapter_transition_removes_heading_and_repeated_opening():
+    cleaned = audio_generation_service.clean_chapter_transition(
+        'Cô nói: “Đợi tôi ở sân ga.” Đồng hồ chỉ 9 giờ.',
+        '## CHƯƠNG 2: Tiếp tục\nCô nói: "Đợi tôi ở sân ga!" Đồng hồ chỉ 9 giờ. Nam quay người bước đi.',
+    )
+    assert cleaned == "Nam quay người bước đi."
 
 
 def test_continuity_fail_rewrites_once_with_verbatim_failures_then_passes(monkeypatch, tmp_path):

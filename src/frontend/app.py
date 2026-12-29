@@ -20,10 +20,12 @@ from src.backend import (
     DEFAULT_SCREENS, SCREEN_LABELS, dispatch_assistant_message, dispatch_no_code_assistant,
     explain_validation, get_assistant_mount, get_sample_scenarios, load_workflow_summary,
     normalize_overview, resolve_resource, run_sample_scenario, validate_all_fixtures,
-    validate_json_text, get_writable_data_dir,
+    validate_json_text, get_save_root, get_writable_data_dir,
 )
 from src.backend.api_config_service import (load_provider_ui_meta, official_llms, normalize_official_model_ids,
-    save_api_provider, save_api_selection, get_llm_settings, save_llm_settings)
+    save_api_provider, save_api_selection, get_llm_settings, save_llm_settings,
+    load_image_api_configs, save_image_api_config as persist_image_api_config,
+    set_active_image_api_mode, check_image_api_connection)
 from src.backend.account_service import account_key, load_accounts, save_accounts
 from src.backend.audio_generation_service import generate_audio_preview, generate_genre_profile, effective_llm_timeouts
 from src.backend.creative_support_service import CREATIVE_AGENT_METADATA, analyze_consistency_review, build_creative_guidance
@@ -32,6 +34,10 @@ from src.backend.social_post_service import (PLATFORMS, build_post, post_preview
     load_social_accounts, save_social_account, select_social_account, delete_social_account,
     suggested_title, default_schedule, validate_post)
 from src.backend.image_clip_service import IMAGE_MODES, load_image_config, save_image_config, validate_image, make_default_image, generate_image_from_story, build_final_clip
+from src.backend.visual_generation_service import (
+    build_visual_plan, generate_scene_images, get_visual_output_paths,
+    render_static_video_ffmpeg, save_visual_plan,
+)
 from src.ui.theme import (DEFAULT_THEME_MODE, PALETTES, LAYOUT, TYPOGRAPHY_SCALE, make_font,
     get_font_spec, resolve_font_family, apply_appearance_mode, style_card, style_button,
     style_entry, style_textbox, style_checkbox, mask_secret_preview)
@@ -48,6 +54,65 @@ SECRET_REF_RE = re.compile(r"(?:env:[A-Z][A-Z0-9_]*|secretstore:[A-Za-z0-9._-]+)
 # Tắt tạm thời các điều khiển tạo ảnh GenAI trên giao diện.
 IMAGE_AGENT_UI_ENABLED = False
 _logger = logging.getLogger(__name__)
+
+
+def parse_auto_chapter_batches(value: str | int | None, chapter_count: int) -> list[list[int]]:
+    """Parse an automatic batch size into sequential chapter groups."""
+    if isinstance(chapter_count, bool):
+        raise ValueError("Số chương phải là số nguyên không âm.")
+    try:
+        total = int(chapter_count)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Số chương phải là số nguyên không âm.") from exc
+    if total < 0 or str(total) != str(chapter_count).strip():
+        raise ValueError("Số chương phải là số nguyên không âm.")
+    if total == 0:
+        return []
+
+    raw = "" if value is None else str(value).strip()
+    if not raw:
+        batch_size = total
+    elif re.fullmatch(r"[0-9]+", raw):
+        batch_size = int(raw)
+        if batch_size < 1:
+            raise ValueError("Kích thước lô phải là số nguyên dương.")
+    else:
+        raise ValueError("Kích thước lô phải là số nguyên dương.")
+
+    chapters = list(range(1, total + 1))
+    if batch_size >= total:
+        return [chapters]
+    return [chapters[index:index + batch_size] for index in range(0, total, batch_size)]
+
+
+def parse_manual_chapter_selection(value: str, scripted_chapter_count: int) -> list[int]:
+    """Parse comma-separated chapter numbers/ranges bounded by available scripts."""
+    if isinstance(scripted_chapter_count, bool):
+        raise ValueError("Số chương có kịch bản không hợp lệ.")
+    try:
+        total = int(scripted_chapter_count)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Số chương có kịch bản không hợp lệ.") from exc
+    if total < 0 or str(total) != str(scripted_chapter_count).strip():
+        raise ValueError("Số chương có kịch bản không hợp lệ.")
+
+    raw = str(value or "").strip()
+    if not raw:
+        return []
+    selected: set[int] = set()
+    for token in raw.split(","):
+        part = token.strip()
+        match = re.fullmatch(r"([0-9]+)(?:\s*-\s*([0-9]+))?", part)
+        if not match:
+            raise ValueError(f"Định dạng chương không hợp lệ: {part or '(trống)'}.")
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) is not None else start
+        if start < 1 or end < 1 or start > end:
+            raise ValueError(f"Khoảng chương không hợp lệ: {part}.")
+        if end > total:
+            raise ValueError(f"Chương {end} vượt số chương có kịch bản ({total}).")
+        selected.update(range(start, end + 1))
+    return sorted(selected)
 
 
 def get_writable_config_path():
@@ -125,6 +190,7 @@ class DesktopAppController:
         self.last_configuration_test: dict[str, Any] | None = None
         self.account_config_path = account_config_path
         self.api_config_path = api_config_path
+        self.image_api_configs = load_image_api_configs(config_path=api_config_path)
         self.social_accounts_path = social_accounts_path
         self.social_posts_path = social_posts_path
         self.image_config_path = image_config_path
@@ -491,9 +557,10 @@ class DesktopAppController:
                 "generation_request": data.get("generation_request", {}),
                 "tts_config": data.get("tts_config", {}), "audio_path": data.get("audio_path", ""),
             }]
-        if not self.chapters:
-            return False
         self._active_project_source_path = source_path
+        if not self.chapters:
+            self._restore_preview_state(data)
+            return False
         saved_number = data.get("selected_chapter_number")
         try:
             saved_number = int(saved_number) if saved_number is not None else None
@@ -509,6 +576,7 @@ class DesktopAppController:
                 self.last_generation_request = {}
                 self.last_tts_config = None
                 self.voice_output_path = ""
+                self._restore_preview_state(data)
                 return True
             self.selected_chapter_index = match
             self.selected_chapter_number = saved_number
@@ -517,6 +585,11 @@ class DesktopAppController:
             chapter = self.chapters[self.selected_chapter_index]
             self.selected_chapter_number = int(chapter.get("chapter_index", self.selected_chapter_index + 1))
         chapter = self.chapters[self.selected_chapter_index]
+        preview_chapter = data.get("preview_chapter_number")
+        preview_data = chapter if preview_chapter is None or int(preview_chapter) == self.selected_chapter_number else {}
+        if not preview_data:
+            preview_data = data
+        self._restore_preview_state(preview_data)
         self.generated_script_text = str(chapter.get("script_text", ""))
         request = chapter.get("generation_request", data.get("generation_request"))
         self.last_generation_request = request if isinstance(request, dict) else {"voice": self.voice_gender}
@@ -526,6 +599,25 @@ class DesktopAppController:
         self.generation_status = f"Đã khôi phục {len(self.chapters)} chương từ ổ đĩa."
         self.script_step_status = "Hoàn tất"
         return True
+
+    def _restore_preview_state(self, data: dict[str, Any]) -> None:
+        self.preview_audio_path = ""
+        self.preview_tts_mode = None
+        self.preview_voice_signature = None
+        self.preview_remainder_text = ""
+        preview_path = Path(str(data.get("preview_audio_path") or "")).expanduser()
+        try:
+            valid = preview_path.is_file() and preview_path.stat().st_size > 0
+        except OSError:
+            valid = False
+        if not valid:
+            return
+        self.preview_audio_path = str(preview_path.resolve())
+        self.preview_tts_mode = data.get("preview_tts_mode")
+        signature = data.get("preview_voice_signature")
+        self.preview_voice_signature = signature if isinstance(signature, dict) else None
+        self.preview_remainder_text = str(data.get("preview_remainder_text") or "")
+        self.voice_preview_approved = False
 
     @staticmethod
     def _is_placeholder_script(text: Any) -> bool:
@@ -537,6 +629,54 @@ class DesktopAppController:
         # Audio metadata cannot make an empty/placeholder chapter a generated
         # chapter. Step 1 must reuse that chapter's slot instead of skipping it.
         return not cls._is_placeholder_script(chapter.get("script_text"))
+
+    @staticmethod
+    def _safe_project_slug(value: Any) -> str:
+        raw = str(value or "project").strip()
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+        return slug or "project"
+
+    @staticmethod
+    def _atomic_mirror_write(path: Path, data: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with temporary.open("wb") as handle:
+                handle.write(data)
+                handle.flush()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _mirror_chapter_text(self, chapter_number: int, text: str) -> None:
+        try:
+            target = (get_save_root() / self._safe_project_slug(self.project_id) / "chapters"
+                      / f"chuong_{int(chapter_number):02d}.txt")
+            self._atomic_mirror_write(target, str(text or "").encode("utf-8"))
+        except (OSError, ValueError) as exc:
+            _logger.warning("Không thể đồng bộ bản thảo Chương %s vào save/: %s", chapter_number, exc)
+
+    def _mirror_voice_file(self, source: str | Path, chapter_number: int | None = None,
+                           *, full_story: bool = False) -> Path | None:
+        try:
+            source_path = Path(source).expanduser()
+            if not source_path.is_file() or source_path.stat().st_size <= 0:
+                return None
+            filename = "full_story.mp3" if full_story else f"chuong_{int(chapter_number):02d}.mp3"
+            target = get_save_root() / self._safe_project_slug(self.project_id) / "voice" / filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                with source_path.open("rb") as source_handle, temporary.open("wb") as target_handle:
+                    shutil.copyfileobj(source_handle, target_handle)
+                    target_handle.flush()
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return target
+        except (OSError, ValueError) as exc:
+            _logger.warning("Không thể đồng bộ voice vào save/: %s", exc)
+            return None
 
     def _persist_script_draft(self):
         from src.backend.api_config_service import _atomic_write_json
@@ -560,12 +700,20 @@ class DesktopAppController:
                 "tts_config": self.last_tts_config or {},
                 "audio_path": current.get("audio_path", self.voice_output_path),
             })
+            if self.preview_audio_path:
+                current.update({
+                    "preview_audio_path": self.preview_audio_path,
+                    "preview_tts_mode": self.preview_tts_mode,
+                    "preview_voice_signature": self.preview_voice_signature,
+                    "preview_remainder_text": self.preview_remainder_text,
+                })
             if chapter_position is None:
                 self.chapters.append(current)
                 chapter_position = len(self.chapters) - 1
             else:
                 self.chapters[chapter_position] = current
             self.selected_chapter_index = chapter_position
+            self._mirror_chapter_text(chapter_number, self.generated_script_text)
         _atomic_write_json(self.draft_path, {
             "project_id": self.project_id,
             "chapters": self.chapters,
@@ -576,6 +724,12 @@ class DesktopAppController:
             "generation_request": self.last_generation_request or {},
             "tts_config": self.last_tts_config or {},
             "audio_path": self.voice_output_path,
+            "preview_audio_path": self.preview_audio_path,
+            "preview_chapter_number": getattr(self, "selected_chapter_number", 1),
+            "preview_tts_mode": self.preview_tts_mode,
+            "preview_voice_signature": self.preview_voice_signature,
+            "preview_remainder_text": self.preview_remainder_text,
+            "preview_chapter_number": getattr(self, "selected_chapter_number", 1),
             "main_character": self.main_character,
             "ending": self.ending,
             "chapter_count": self.chapter_count,
@@ -644,9 +798,7 @@ class DesktopAppController:
             self.last_generation_request = {}
             self.last_tts_config = None
             self.voice_output_path = ""
-            self.preview_audio_path = ""
-            self.preview_remainder_text = ""
-            self.voice_preview_approved = False
+            self._restore_preview_state({})
             self.generation_status = f"Chương {chapter_index} chưa được tạo."
             self._persist_script_draft()
             return {"chapter_index": chapter_index, "script_text": "", "audio_path": ""}
@@ -658,18 +810,21 @@ class DesktopAppController:
             if current is not None:
                 current.update({"script_text": self.generated_script_text,
                                 "generation_request": self.last_generation_request or {},
-                                "tts_config": self.last_tts_config or {}})
+                                "tts_config": self.last_tts_config or {},
+                                "preview_audio_path": self.preview_audio_path,
+                                "preview_tts_mode": self.preview_tts_mode,
+                                "preview_voice_signature": self.preview_voice_signature,
+                                "preview_remainder_text": self.preview_remainder_text})
         self.selected_chapter_index = match
         self.selected_chapter_number = chapter_index
         chapter = self.chapters[match]
+        self._restore_preview_state(chapter)
         self.generated_script_text = str(chapter.get("script_text", ""))
         request = chapter.get("generation_request")
         self.last_generation_request = request if isinstance(request, dict) else {}
         config = chapter.get("tts_config")
         self.last_tts_config = config if isinstance(config, dict) else None
         self.voice_output_path = str(chapter.get("audio_path") or "")
-        self.preview_audio_path = ""
-        self.preview_remainder_text = ""
         self.voice_preview_approved = False
         self.generation_status = f"Đang xem chương {chapter_index} / {len(self.chapters)}."
         self._persist_script_draft()
@@ -734,6 +889,7 @@ class DesktopAppController:
             raise RuntimeError(f"Render chương {chapter_number} không tạo được file audio.")
         chapter["audio_path"] = str(audio_path)
         self.voice_output_path = str(audio_path)
+        self._mirror_voice_file(audio_path, chapter_number)
         self._persist_script_draft()
         return {**result, "audio_path": str(audio_path), "chapter_index": chapter_number}
 
@@ -819,18 +975,28 @@ class DesktopAppController:
             combined_path = None
             if combine:
                 all_audio = []
+                combined_chapters = []
                 for chapter_number in selected:
                     chapter = next((item for item in self.chapters
                                     if int(item.get("chapter_index", -1)) == chapter_number), None)
                     path = Path(str((chapter or {}).get("audio_path") or "")).expanduser()
                     if path.is_file() and path.stat().st_size > 0:
                         all_audio.append(path.resolve())
+                        combined_chapters.append(chapter_number)
                 if all_audio:
                     from src.backend.audio_generation_service import _concat_chapter_audio_paths
                     destination = Path(output_dir or self.last_tts_output_dir or get_writable_data_dir() / "audio")
                     destination.mkdir(parents=True, exist_ok=True)
-                    combined_path = destination / f"full_story_{uuid.uuid4().hex}.mp3"
+                    if len(combined_chapters) == 1:
+                        chapter_group = f"ch{combined_chapters[0]}"
+                    elif combined_chapters == list(range(combined_chapters[0], combined_chapters[-1] + 1)):
+                        chapter_group = f"ch{combined_chapters[0]}-{combined_chapters[-1]}"
+                    else:
+                        chapter_group = "_".join(f"{number}" for number in combined_chapters)
+                        chapter_group = f"ch{chapter_group}"
+                    combined_path = destination / f"full_story_{chapter_group}_{uuid.uuid4().hex}.mp3"
                     _concat_chapter_audio_paths(all_audio, combined_path)
+                    self._mirror_voice_file(combined_path, full_story=True)
             return {"ok": not errors, "chapters": results, "skipped": skipped, "errors": errors,
                     "stopped": self._stop_chapter_batch.is_set(),
                     "combined_audio_path": str(combined_path) if combined_path else None}
@@ -1012,18 +1178,44 @@ class DesktopAppController:
         self.audio_preferences = data
         return data
 
+    def save_image_api_settings(self, mode, *, provider, base_url, api_key, model, aspect_ratio, size=""):
+        """Save an image API profile outside the shared LLM/TTS provider contract."""
+        result = persist_image_api_config(
+            mode, provider=provider, base_url=base_url, api_key=api_key, model=model,
+            aspect_ratio=aspect_ratio, size=size, config_path=self.api_config_path,
+        )
+        if result.get("ok"):
+            self.image_api_configs = load_image_api_configs(config_path=self.api_config_path)
+        return result
+
+    def select_image_api_mode(self, mode):
+        """Persist the active image provider mode without changing LLM selection."""
+        if not set_active_image_api_mode(mode, config_path=self.api_config_path):
+            return False
+        self.image_api_configs = load_image_api_configs(config_path=self.api_config_path)
+        return True
+
     def save_aux_api(self, kind, *, url, model, secret_ref, config_path=None):
-        """Persist image/social provider metadata without replacing other API providers."""
+        """Persist social metadata separately and route legacy image calls to image namespace."""
+        if kind == "image":
+            result = persist_image_api_config(
+                "third_party", provider="openai_compatible", base_url=str(url).strip(),
+                api_key=str(secret_ref).strip(), model=str(model).strip(), aspect_ratio="16:9",
+                config_path=config_path or self.api_config_path,
+            )
+            if result.get("ok"):
+                self.image_api_configs = load_image_api_configs(config_path=config_path or self.api_config_path)
+            return result
         from src.backend.api_config_service import save_api_provider
-        groups = {"image": "image_video", "social": "assistant_chat"}
+        groups = {"social": "assistant_chat"}
         if kind not in groups: raise ValueError("Nhóm API không hợp lệ.")
         group = groups[kind]
-        provider_id = "desktop_image_genai" if kind == "image" else "desktop_social_api"
-        label = "GenAI hình ảnh" if kind == "image" else "MXH · đăng bài"
+        provider_id = "desktop_social_api"
+        label = "MXH · đăng bài"
         result = save_api_provider({"provider_id": provider_id, "display_name": label,
-            "vendor": "custom_" + kind, "source_type": "third_party_gateway", "base_url": str(url).strip(),
+            "vendor": "custom_social", "source_type": "third_party_gateway", "base_url": str(url).strip(),
             "capability_groups": [group], "auth": {"secret_ref": str(secret_ref).strip(), "auth_scheme": "bearer"},
-            "models": [{"model_id": str(model).strip(), "capability_group": group, "roles": ["image_gen" if kind == "image" else "assistant"]}],
+            "models": [{"model_id": str(model).strip(), "capability_group": group, "roles": ["assistant"]}],
             "priority": 3, "enabled": True}, config_path=config_path or self.api_config_path)
         if not result.get("ok"):
             return {"ok": False, "error": result.get("error", "Không lưu được cấu hình API.")}
@@ -1698,9 +1890,20 @@ class DesktopAppController:
                 or signature.get("postprocess_preset") != self.vieneu_preset):
             raise RuntimeError("Bước 2: cấu hình giọng đổi sau preview; hãy tạo preview mới trước khi chốt.")
         if not self.preview_remainder_text:
+            final_audio_path = Path(self.preview_audio_path).expanduser().resolve()
+            if not final_audio_path.is_file() or final_audio_path.stat().st_size <= 0:
+                raise RuntimeError("Bước 2: tệp voice preview không còn hợp lệ; hãy tạo preview lại.")
+            self.voice_output_path = str(final_audio_path)
+            chapter = self.chapters[self.selected_chapter_index]
+            chapter["audio_path"] = self.voice_output_path
+            chapter["status"] = "rendered"
+            self._persist_script_draft()
+            self._mirror_voice_file(final_audio_path, int(getattr(
+                self, "selected_chapter_number", self.selected_chapter_index + 1
+            )))
             self.voice_preview_approved = True
             self.tts_step_status = "Hoàn tất"
-            return {"ok": True, "audio_path": self.preview_audio_path, "preview_only": False}
+            return {"ok": True, "audio_path": self.voice_output_path, "preview_only": False}
         if not Path(self.preview_audio_path).is_file():
             raise RuntimeError("Bước 2: tệp voice preview không còn tồn tại; hãy tạo preview lại.")
         config, _tts_provider = self._generation_config()
@@ -1726,6 +1929,13 @@ class DesktopAppController:
                 raise RuntimeError("Bước 2: không hoàn tất phần voice còn lại.")
             final_audio_path = Path(result["audio_path"]).expanduser().resolve()
             self.voice_output_path = str(final_audio_path)
+            chapter = self.chapters[self.selected_chapter_index]
+            chapter["audio_path"] = self.voice_output_path
+            chapter["status"] = "rendered"
+            self._persist_script_draft()
+            self._mirror_voice_file(final_audio_path, int(getattr(
+                self, "selected_chapter_number", self.selected_chapter_index + 1
+            )))
             self.preview_audio_path = self.voice_output_path
             try:
                 if preview_path_to_remove.resolve() != final_audio_path:
@@ -1735,7 +1945,6 @@ class DesktopAppController:
             self.preview_remainder_text = ""
             self.voice_preview_approved = True
             self.tts_step_status = "Hoàn tất"
-            self._persist_script_draft()
             return {**result, "audio_path": self.voice_output_path, "ok": True}
         except Exception:
             self.generated_script_text = full_script
@@ -2233,6 +2442,8 @@ class VideDesktopApp:
             self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build_shell()
         self._navigate("dashboard")
+        self.root.after(0, lambda: self._sync_approve_preview_button(
+            reason="Chưa có file preview hợp lệ — hãy chọn ‘Tạo preview giọng’."))
 
     def _on_close(self):
         self._flush_project_idea()
@@ -2570,6 +2781,25 @@ class VideDesktopApp:
         self.full_log_box.pack(fill="both", expand=True, padx=LAYOUT.pad_md, pady=(0, LAYOUT.pad_md))
         self._filter_logs()
 
+    def _sync_approve_preview_button(self, *, rendering=False, reason=""):
+        button = getattr(self, "approve_preview_button", None)
+        if button is None:
+            return False
+        preview_path = Path(str(getattr(self.controller, "preview_audio_path", "") or "")).expanduser()
+        has_preview = preview_path.is_file() and preview_path.stat().st_size > 0
+        is_rendering = rendering or getattr(self.controller, "tts_step_status", "") == "Đang chạy"
+        enabled = has_preview and not is_rendering
+        button.configure(state="normal" if enabled else "disabled")
+        if hasattr(self, "approve_preview_hint"):
+            if enabled:
+                hint = "Preview sẵn sàng — có thể chốt giọng."
+            elif is_rendering:
+                hint = "Đang render voice; vui lòng chờ hoàn tất."
+            else:
+                hint = reason or "Chưa có file preview hợp lệ — hãy chọn ‘Tạo preview giọng’."
+            self.approve_preview_hint.configure(text=hint)
+        return enabled
+
     def _log(self, level, message):
         logging_method = getattr(logging, {"INFO": "info", "WARN": "warning", "ERROR": "error"}.get(level, "info"))
         logging_method("%s", str(message))
@@ -2792,14 +3022,12 @@ class VideDesktopApp:
         self.chapter.bind("<FocusOut>", lambda _event: self._refresh_chapter_selector_from_count())
         self.chapter.bind("<Return>", lambda _event: self._refresh_chapter_selector_from_count())
         ctk.CTkLabel(left, text="Mỗi chương cần > 1.500 từ trước khi xuất voice / đăng bài.", font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", padx=16, pady=(0, 14))
-        self._render_model_picker(right)
+        self._render_script_api_section(right)
+        self._render_image_api_section(right)
         ctk.CTkLabel(right, text="Effort cho lượt chạy hiện tại", text_color=self.colors["muted"]).pack(anchor="w", padx=16, pady=(2, 0))
         self.quick_effort_var = ctk.StringVar(value=self._effort_label(self.controller.llm_effort))
         ctk.CTkOptionMenu(right, values=["Mặc định (không gửi)", "minimal", "low", "medium", "high"],
             variable=self.quick_effort_var, command=self._quick_effort_changed).pack(fill="x", padx=16, pady=(2, 4))
-        if self.controller.api_section is None:
-            self.controller.select_api_section("official")
-        self._apply_api_section()
         self._render_aux_api_setup(right)
         self.config_test_status = ctk.CTkLabel(right, text="Chạy thử gồm hai bước độc lập.", anchor="w", text_color=self.colors["muted"], wraplength=390)
         self.config_test_status.pack(fill="x", padx=16, pady=(2, 4))
@@ -2903,6 +3131,41 @@ class VideDesktopApp:
             self.batch_actions, "Tạo kịch bản tất cả chương", self._generate_all_scripts, "primary"
         )
         self.generate_all_scripts_button.pack(side="left")
+
+        group_render_frame = ctk.CTkFrame(render_section, fg_color="transparent")
+        group_render_frame.pack(fill="x", padx=10, pady=(0, 8))
+        group_mode_row = ctk.CTkFrame(group_render_frame, fg_color="transparent")
+        group_mode_row.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(
+            group_mode_row, text="Render & ghép nhóm:", anchor="w",
+            text_color=self.colors["muted"],
+        ).pack(side="left", padx=(0, 8))
+        self.chapter_group_mode_var = ctk.StringVar(value="Tự chia lô")
+        self.chapter_group_mode_menu = ctk.CTkOptionMenu(
+            group_mode_row,
+            values=["Tự chia lô", "Chọn thủ công"],
+            variable=self.chapter_group_mode_var,
+            command=self._chapter_group_mode_changed,
+            width=130,
+        )
+        self.chapter_group_mode_menu.pack(side="left", padx=(0, 6))
+        self.chapter_group_input = ctk.CTkEntry(
+            group_mode_row, width=230,
+            placeholder_text="Kích thước lô · trống = tất cả",
+        )
+        self.chapter_group_input.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.chapter_group_input.bind("<Return>", lambda _event: self._render_chapter_groups())
+        self.render_chapter_groups_button = self._button(
+            group_mode_row, "Render & ghép nhóm chương", self._render_chapter_groups, "primary",
+        )
+        self.render_chapter_groups_button.pack(side="left")
+        self.chapter_group_status_label = ctk.CTkLabel(
+            group_render_frame,
+            text="Tự chia lô: để trống sẽ ghép toàn bộ chương có kịch bản.",
+            anchor="w", text_color=self.colors["muted"], wraplength=760,
+        )
+        self.chapter_group_status_label.pack(fill="x")
+
         self.batch_progress_frame = ctk.CTkFrame(render_section, fg_color="transparent")
         self.batch_progress_frame.pack(fill="x", padx=10, pady=(0, 8))
         self.batch_progress_bar = ctk.CTkProgressBar(self.batch_progress_frame)
@@ -2917,6 +3180,7 @@ class VideDesktopApp:
                                               border_width=2)
         self.stop_batch_button.pack(side="right", padx=(8, 0))
         self.batch_progress_frame.pack_forget()
+        self._render_visual_generation_panel(body)
         # Legacy drafts live in their own full-width dark-theme card below current-project rendering.
         self.legacy_card = self._card(body, elevated=True, corner_radius=10)
         self.legacy_card.pack(fill="x", pady=(0, 8))
@@ -2994,7 +3258,7 @@ class VideDesktopApp:
         self._sync_role_voice_controls()
         self.vieneu_preset_var = ctk.StringVar(value=self.controller.vieneu_preset or "Không hậu kỳ")
         self._label(right, "Hậu kỳ âm thanh (FFmpeg preset)")
-        ctk.CTkOptionMenu(right, values=["Không hậu kỳ", "warm_story", "dark_thriller"], variable=self.vieneu_preset_var,
+        ctk.CTkOptionMenu(right, values=["Không hậu kỳ", "warm", "dark"], variable=self.vieneu_preset_var,
             command=lambda value: self.controller.save_audio_preferences(vieneu_preset="" if value == "Không hậu kỳ" else value)).pack(fill="x", padx=16, pady=3)
         self.voice = ctk.StringVar(value=self.controller.voice_gender)
         ctk.CTkLabel(right, text="Ngôn ngữ TTS và voice được giữ khi chuyển trang / mở lại ứng dụng.", font=make_font("small"), text_color=self.colors["muted"]).pack(anchor="w", padx=16, pady=(0, 3))
@@ -3010,21 +3274,484 @@ class VideDesktopApp:
         self.approve_preview_button = self._button(player_controls, "Chốt giọng & render phần còn lại", self._approve_voice_preview, "primary", state="disabled")
         self.approve_preview_button.pack(side="left", padx=4)
         self.voice_player = None
-        self.preview_label = ctk.CTkLabel(player, text=self._preview_text(), text_color=self.colors["muted"]); self.preview_label.pack(pady=(2, 10))
+        self.preview_label = ctk.CTkLabel(player, text=self._preview_text(), text_color=self.colors["muted"]); self.preview_label.pack(pady=(2, 2))
+        self.approve_preview_hint = ctk.CTkLabel(player, text="Chưa có file preview", font=make_font("small"), text_color=self.colors["muted"])
+        self.approve_preview_hint.pack(pady=(0, 8))
+        self._sync_approve_preview_button()
         self.tts_progress_bar = ctk.CTkProgressBar(self.page)
         self.tts_progress_bar.pack(fill="x", side="bottom", pady=(0, 4))
         self.tts_progress_bar.set(self.controller.tts_progress)
         self._footer(self._dashboard, self._continue); self._bubble()
 
+    def _render_visual_generation_panel(self, parent):
+        """Render the optional, independent scene-image and static-video workflow."""
+        card = self._card(parent, elevated=True, corner_radius=10)
+        card.pack(fill="x", pady=(0, 8))
+        self.visual_panel_expanded = False
+        self.visual_panel_toggle = self._button(
+            card, "＋ Hình ảnh & Video tĩnh (16:9)", self._toggle_visual_generation_panel,
+            "secondary", anchor="w",
+        )
+        self.visual_panel_toggle.pack(fill="x", padx=8, pady=6)
+        self.visual_panel_content = ctk.CTkFrame(card, fg_color="transparent")
+        row = ctk.CTkFrame(self.visual_panel_content, fg_color="transparent")
+        row.pack(fill="x", padx=8, pady=(2, 5))
+        ctk.CTkLabel(row, text="Số cảnh", text_color=self.colors["muted"]).pack(side="left", padx=(0, 8))
+        self.visual_target_scenes_entry = ctk.CTkEntry(row, width=76)
+        self.visual_target_scenes_entry.insert(0, "5")
+        self.visual_target_scenes_entry.pack(side="left")
+        self.visual_generate_button = self._button(
+            row, "Tạo kế hoạch & sinh ảnh", self._start_visual_image_generation, "primary")
+        self.visual_generate_button.pack(side="left", padx=8)
+        self.visual_video_button = self._button(
+            row, "Ghép video 16:9 (FFmpeg)", self._start_static_video_render, "secondary")
+        self.visual_video_button.pack(side="left")
+        self.visual_status_label = ctk.CTkLabel(
+            self.visual_panel_content, text="Ảnh/video là tùy chọn, độc lập với Story và TTS.",
+            anchor="w", justify="left", wraplength=900, text_color=self.colors["muted"],
+        )
+        self.visual_status_label.pack(fill="x", padx=8, pady=(0, 5))
+        self.visual_thumbnail_frame = ctk.CTkFrame(self.visual_panel_content, fg_color="transparent")
+        self.visual_thumbnail_frame.pack(fill="x", padx=8, pady=(0, 8))
+
+    def _toggle_visual_generation_panel(self):
+        self.visual_panel_expanded = not getattr(self, "visual_panel_expanded", False)
+        if self.visual_panel_expanded:
+            self.visual_panel_content.pack(fill="x", padx=8, pady=(0, 6))
+            self.visual_panel_toggle.configure(text="－ Hình ảnh & Video tĩnh (16:9)")
+            self._refresh_visual_thumbnails()
+        else:
+            self.visual_panel_content.pack_forget()
+            self.visual_panel_toggle.configure(text="＋ Hình ảnh & Video tĩnh (16:9)")
+
+    def _visual_context(self):
+        controller = self.controller
+        chapters = [item for item in getattr(controller, "chapters", []) if isinstance(item, dict)]
+        current = str(getattr(controller, "generated_script_text", "") or "").strip()
+        if current:
+            selected = getattr(controller, "selected_chapter_number", None)
+            found = next((item for item in chapters if item.get("chapter_index") == selected), None)
+            if found is None:
+                chapters = chapters + [{"chapter_index": selected or 1, "script_text": current}]
+            else:
+                chapters = [dict(item, script_text=current) if item is found else item for item in chapters]
+        chapters = sorted((item for item in chapters if str(item.get("script_text") or "").strip()),
+                          key=lambda item: int(item.get("chapter_index", 0) or 0))
+        if not chapters:
+            raise RuntimeError("Chưa có nội dung kịch bản để lập kế hoạch hình ảnh.")
+        texts = [f"Chương {item.get('chapter_index', index + 1)}\\n{item['script_text']}"
+                 for index, item in enumerate(chapters)]
+        bibles = []
+        for item in chapters:
+            request = item.get("generation_request")
+            bible = request.get("story_bible") if isinstance(request, dict) else None
+            if bible and bible not in bibles:
+                bibles.append(bible)
+        story_bible = bibles[-1] if len(bibles) == 1 else bibles or {}
+        slug = controller._safe_project_slug(getattr(controller, "project_id", "project"))
+        return "\\n\\n".join(texts), story_bible, get_visual_output_paths(slug)
+
+    def _visual_after(self, callback):
+        root = getattr(self, "root", None)
+        if root is not None:
+            try:
+                root.after(0, callback)
+            except Exception:
+                pass
+
+    def _set_visual_status(self, text, *, error=False):
+        widget = getattr(self, "visual_status_label", None)
+        if widget is not None:
+            try:
+                if widget.winfo_exists():
+                    widget.configure(text=str(text), text_color="#d34b52" if error else "#36a269" if "hoàn tất" in str(text).lower() else self.colors["muted"])
+            except Exception:
+                pass
+
+    def _start_visual_image_generation(self):
+        if getattr(self, "_visual_job_running", False):
+            self._set_visual_status("Đang có tác vụ hình ảnh/video chạy.", error=True)
+            return
+        try:
+            target_scenes = int(self.visual_target_scenes_entry.get().strip())
+            if not 1 <= target_scenes <= 30:
+                raise ValueError("Số cảnh phải từ 1 đến 30.")
+            chapters_text, story_bible, paths = self._visual_context()
+        except Exception as exc:
+            self._set_visual_status(str(exc), error=True)
+            return
+        self._visual_job_running = True
+        self.visual_generate_button.configure(state="disabled")
+        self.visual_video_button.configure(state="disabled")
+        self._set_visual_status("Đang lập kế hoạch và gọi API tạo ảnh…")
+
+        def worker():
+            try:
+                plan = build_visual_plan(chapters_text, story_bible, target_scenes=target_scenes)
+                save_visual_plan(plan, paths["visual_plan_path"])
+                images = generate_scene_images(plan, paths["visuals_dir"])
+                result = (plan, images, paths)
+                error = None
+            except Exception as exc:
+                result, error = None, str(exc)
+
+            def finish():
+                self._visual_job_running = False
+                if hasattr(self, "visual_generate_button"):
+                    self.visual_generate_button.configure(state="normal")
+                if hasattr(self, "visual_video_button"):
+                    self.visual_video_button.configure(state="normal")
+                if error:
+                    self._set_visual_status(f"Lỗi tạo ảnh: {error}", error=True)
+                else:
+                    plan, images, out_paths = result
+                    self._set_visual_status(f"Tạo ảnh hoàn tất: {len(images)} scene · {out_paths['visuals_dir']}")
+                    self._refresh_visual_thumbnails(images)
+            self._visual_after(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True, "mode": "async_started"}
+
+    def _refresh_visual_thumbnails(self, images=None):
+        frame = getattr(self, "visual_thumbnail_frame", None)
+        if frame is None:
+            return
+        try:
+            for child in frame.winfo_children():
+                child.destroy()
+            if images is None:
+                _text, _bible, paths = self._visual_context()
+                images = sorted(paths["visuals_dir"].glob("scene_*.png")) if paths["visuals_dir"].is_dir() else []
+            from PIL import Image
+            for image_path in images:
+                if not Path(image_path).is_file():
+                    continue
+                image = Image.open(image_path)
+                image.thumbnail((150, 84))
+                photo = ctk.CTkImage(light_image=image, dark_image=image, size=image.size)
+                tile = ctk.CTkFrame(frame, fg_color="transparent")
+                tile.pack(side="left", padx=4)
+                label = ctk.CTkLabel(tile, text="", image=photo)
+                label.image = photo
+                label.pack()
+                ctk.CTkLabel(tile, text=Path(image_path).name, font=make_font("small")).pack()
+        except Exception as exc:
+            self._set_visual_status(f"Không tải được thumbnail: {exc}", error=True)
+
+    def _start_static_video_render(self):
+        if getattr(self, "_visual_job_running", False):
+            self._set_visual_status("Đang có tác vụ hình ảnh/video chạy.", error=True)
+            return
+        try:
+            _text, _bible, paths = self._visual_context()
+            plan_path = paths["visual_plan_path"]
+            plan = __import__("json").loads(plan_path.read_text(encoding="utf-8"))
+            scene_count = len(plan.get("scenes", []))
+            images = [paths["visuals_dir"] / f"scene_{int(item['scene_index']):02d}.png" for item in plan["scenes"]]
+            if scene_count < 1 or any(not path.is_file() or path.stat().st_size <= 0 for path in images):
+                raise RuntimeError("Chưa có đủ ảnh scene theo visual_plan.json; hãy tạo ảnh trước.")
+            audio_candidates = []
+            selected_audio = Path(getattr(self.controller, "voice_output_path", ""))
+            if selected_audio.is_file() and selected_audio.suffix.lower() == ".mp3":
+                audio_candidates.append(selected_audio)
+            audio_candidates.extend([paths["project_dir"] / "voice" / "full_story.mp3"])
+            audio_candidates.extend(sorted((paths["project_dir"] / "voice").glob("chuong_*.mp3"))
+                                    if (paths["project_dir"] / "voice").is_dir() else [])
+            audio_path = next((path for path in audio_candidates if path.is_file() and path.stat().st_size > 0), None)
+            if audio_path is None:
+                raise RuntimeError("Cần file audio .mp3 đã render trong voice/ trước khi ghép video.")
+        except Exception as exc:
+            self._set_visual_status(str(exc), error=True)
+            return {"ok": False, "error": str(exc)}
+        self._visual_job_running = True
+        self.visual_generate_button.configure(state="disabled")
+        self.visual_video_button.configure(state="disabled")
+        self._set_visual_status(f"Đang ghép video từ {audio_path.name} bằng FFmpeg…")
+
+        def worker():
+            try:
+                output = render_static_video_ffmpeg(paths["visuals_dir"], audio_path,
+                    paths["video_path"], plan_path)
+                error = None
+            except Exception as exc:
+                output, error = None, str(exc)
+
+            def finish():
+                self._visual_job_running = False
+                if hasattr(self, "visual_generate_button"):
+                    self.visual_generate_button.configure(state="normal")
+                if hasattr(self, "visual_video_button"):
+                    self.visual_video_button.configure(state="normal")
+                self._set_visual_status(f"Video hoàn tất: {output}" if not error else f"Lỗi FFmpeg: {error}", error=bool(error))
+            self._visual_after(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True, "mode": "async_started"}
+
+    def _render_script_api_section(self, parent):
+        """Wrap the existing official/gateway LLM controls in a collapsed parent."""
+        # Explicit navigation from API & Accounts may open the requested section;
+        # otherwise no saved/current section is expanded by default.
+        self.script_api_expanded = self.controller.api_section is not None
+        self.model_type_var = ctk.StringVar(value=self.controller.model_type)
+        card = self._card(parent, elevated=True, corner_radius=10)
+        card.pack(fill="x", padx=12, pady=(4, 6))
+        header = ctk.CTkFrame(card, fg_color="transparent")
+        header.pack(fill="x", padx=8, pady=6)
+        self.script_api_toggle = ctk.CTkButton(
+            header, text=("－ " if self.script_api_expanded else "＋ ") + "API kịch bản (LLM)", anchor="w",
+            command=self._toggle_script_api_section,
+        )
+        self.script_api_toggle.pack(side="left", fill="x", expand=True)
+        self.script_api_active_label = ctk.CTkLabel(
+            header, text="", font=make_font("small"), text_color=self.colors["muted"],
+        )
+        self.script_api_active_label.pack(side="right", padx=(8, 4))
+        self.script_api_content = ctk.CTkFrame(card, fg_color="transparent")
+        self._render_model_picker(self.script_api_content)
+        if self.script_api_expanded:
+            self.script_api_content.pack(fill="x", padx=4, pady=(0, 8))
+        self.script_api_toggle.configure(text=("－ " if self.script_api_expanded else "＋ ") + "API kịch bản (LLM)")
+        self._refresh_script_api_active_label()
+
+    def _refresh_script_api_active_label(self):
+        if not hasattr(self, "script_api_active_label"):
+            return
+        mode = "Bên thứ 3" if self.controller.model_type == "third_party_gateway" else "Chính hãng"
+        self.script_api_active_label.configure(text=f"Đang dùng: {mode}")
+
+    def _toggle_script_api_section(self):
+        self.script_api_expanded = not self.script_api_expanded
+        if self.script_api_expanded:
+            self.script_api_content.pack(fill="x", padx=4, pady=(0, 8))
+        else:
+            self.script_api_content.pack_forget()
+        self.script_api_toggle.configure(text=("－ " if self.script_api_expanded else "＋ ") + "API kịch bản (LLM)")
+        self._refresh_script_api_active_label()
+
+    def _render_image_api_section(self, parent):
+        """Render separate official and third-party image API profiles."""
+        configs = self.controller.image_api_configs
+        self.image_api_active_mode = configs.get("active_mode", "official")
+        self.image_api_section_open = {"official": False, "third_party": False}
+        self.image_api_expanded = False
+        card = self._card(parent, elevated=True, corner_radius=10)
+        card.pack(fill="x", padx=12, pady=(0, 6))
+        header = ctk.CTkFrame(card, fg_color="transparent")
+        header.pack(fill="x", padx=8, pady=6)
+        self.image_api_toggle = ctk.CTkButton(
+            header, text="＋ API ảnh", anchor="w", command=self._toggle_image_api_section,
+        )
+        self.image_api_toggle.pack(side="left", fill="x", expand=True)
+        self.image_api_active_label = ctk.CTkLabel(
+            header, text="", font=make_font("small"), text_color=self.colors["muted"],
+        )
+        self.image_api_active_label.pack(side="right", padx=(8, 4))
+        self.image_api_content = ctk.CTkFrame(card, fg_color="transparent")
+        active = "Chính hãng" if self.image_api_active_mode == "official" else "Bên thứ 3"
+        self.image_api_mode_var = ctk.StringVar(value=active)
+        mode_row = ctk.CTkFrame(self.image_api_content, fg_color="transparent")
+        mode_row.pack(fill="x", padx=10, pady=(4, 2))
+        ctk.CTkLabel(mode_row, text="Chế độ đang dùng", text_color=self.colors["muted"]).pack(side="left", padx=(4, 8))
+        self.image_api_mode_toggle = ctk.CTkSegmentedButton(
+            mode_row, values=["Chính hãng", "Bên thứ 3"], variable=self.image_api_mode_var,
+            command=self._image_api_active_mode_changed,
+        )
+        self.image_api_mode_toggle.pack(side="left", fill="x", expand=True)
+        self.image_api_status = ctk.CTkLabel(self.image_api_content, text="", anchor="w", text_color=self.colors["muted"])
+        self.image_api_status.pack(fill="x", padx=14, pady=(2, 4))
+        self.image_api_profiles = {}
+        self.image_api_expanded = False
+        for mode, title in (("official", "API chính hãng"), ("third_party", "API bên thứ 3")):
+            panel = ctk.CTkFrame(self.image_api_content, fg_color="transparent")
+            toggle = ctk.CTkButton(
+                self.image_api_content, text="＋ " + title, anchor="w",
+                command=lambda selected=mode: self._toggle_image_api_profile(selected),
+            )
+            toggle.pack(fill="x", padx=12, pady=2)
+            self.image_api_profiles[mode] = {"panel": panel, "toggle": toggle, "title": title}
+            saved = configs.get(mode, {})
+            if mode == "official":
+                provider_ids_by_label = {
+                    "OpenAI": "openai", "Fal.ai": "fal_ai", "Replicate": "replicate",
+                    "Gemini / Imagen": "gemini_imagen",
+                }
+                provider_labels_by_id = {value: key for key, value in provider_ids_by_label.items()}
+                provider_var = ctk.StringVar(value=provider_labels_by_id.get(saved.get("provider", "openai"), "OpenAI"))
+                ctk.CTkLabel(panel, text="Provider", anchor="w").pack(fill="x", padx=8, pady=(6, 1))
+                provider_menu = ctk.CTkOptionMenu(
+                    panel, values=list(provider_ids_by_label), variable=provider_var,
+                    command=lambda value: self._image_provider_changed("official", value),
+                )
+                provider_menu.pack(fill="x", padx=8, pady=2)
+                controls = {
+                    "provider_var": provider_var, "provider_menu": provider_menu,
+                    "provider_ids_by_label": provider_ids_by_label,
+                }
+                model_entry = ctk.CTkEntry(panel, placeholder_text="Model name")
+                model_entry.pack(fill="x", padx=8, pady=2)
+            else:
+                saved_provider = saved.get("provider", "openai_compatible")
+                if saved_provider not in {"openai_compatible", "custom_endpoint"}:
+                    saved_provider = "openai_compatible"
+                provider_var = ctk.StringVar(value=(
+                    "OpenAI-compatible images" if saved_provider == "openai_compatible" else "Custom endpoint"
+                ))
+                ctk.CTkLabel(panel, text="Kiểu endpoint", anchor="w").pack(fill="x", padx=8, pady=(6, 1))
+                provider_menu = ctk.CTkOptionMenu(
+                    panel, values=["OpenAI-compatible images", "Custom endpoint"], variable=provider_var,
+                )
+                provider_menu.pack(fill="x", padx=8, pady=2)
+                controls = {"provider_var": provider_var, "provider_menu": provider_menu}
+                base_url_entry = ctk.CTkEntry(panel, placeholder_text="Base URL / Endpoint · https://…")
+                if saved.get("base_url"):
+                    base_url_entry.insert(0, saved["base_url"])
+                base_url_entry.pack(fill="x", padx=8, pady=2)
+                controls["base_url_entry"] = base_url_entry
+                model_entry = ctk.CTkEntry(panel, placeholder_text="Model ID")
+                model_entry.pack(fill="x", padx=8, pady=2)
+            if saved.get("model"):
+                model_entry.insert(0, saved["model"])
+            controls["model_entry"] = model_entry
+            secret_entry = ctk.CTkEntry(panel, placeholder_text="API Key · để trống nếu giữ key đã lưu", show="•")
+            secret_entry.pack(fill="x", padx=8, pady=2)
+            controls["secret_entry"] = secret_entry
+            controls["secret_visible"] = False
+            visibility_button = ctk.CTkButton(
+                panel, text="Hiện API Key", command=lambda selected=mode: self._toggle_image_api_key_visibility(selected),
+            )
+            visibility_button._image_api_visibility_control = True
+            visibility_button.pack(anchor="w", padx=8, pady=2)
+            ratio_var = ctk.StringVar(value=saved.get("aspect_ratio", "16:9"))
+            ctk.CTkOptionMenu(panel, values=["16:9", "9:16", "1:1", "4:3", "3:4"], variable=ratio_var).pack(fill="x", padx=8, pady=2)
+            controls["ratio_var"] = ratio_var
+            if mode == "third_party":
+                size_entry = ctk.CTkEntry(panel, placeholder_text="Kích thước ảnh (ví dụ 1024x1024, tùy chọn)")
+                if saved.get("size"):
+                    size_entry.insert(0, saved["size"])
+                size_entry.pack(fill="x", padx=8, pady=2)
+                controls["size_entry"] = size_entry
+            actions = ctk.CTkFrame(panel, fg_color="transparent")
+            actions.pack(fill="x", padx=8, pady=(4, 2))
+            ctk.CTkButton(actions, text="Lưu", command=lambda selected=mode: self._save_image_api_profile(selected)).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(actions, text="Kiểm tra kết nối nhẹ", command=lambda selected=mode: self._check_image_api_profile(selected)).pack(side="left")
+            controls["actions"] = actions
+            self.image_api_profiles[mode].update(controls)
+        self._refresh_image_api_active_label()
+
+    def _toggle_image_api_section(self):
+        expanded = not getattr(self, "image_api_expanded", False)
+        self.image_api_expanded = expanded
+        if expanded:
+            self.image_api_content.pack(fill="x", padx=4, pady=(0, 8))
+        else:
+            self.image_api_content.pack_forget()
+        self.image_api_toggle.configure(text=("－ " if expanded else "＋ ") + "API ảnh")
+
+    def _refresh_image_api_active_label(self):
+        if hasattr(self, "image_api_active_label"):
+            title = "Chính hãng" if self.image_api_active_mode == "official" else "Bên thứ 3"
+            self.image_api_active_label.configure(text=f"Đang dùng: {title}")
+
+    def _image_api_active_mode_changed(self, selected):
+        mode_label = str(selected or self.image_api_mode_var.get())
+        mode = {"Chính hãng": "official", "Bên thứ 3": "third_party"}.get(mode_label, mode_label)
+        if mode not in {"official", "third_party"}:
+            return False
+        if not self.controller.select_image_api_mode(mode):
+            self.image_api_status.configure(text="Không lưu được chế độ API ảnh.", text_color="#d34b52")
+            self.image_api_mode_var.set("Chính hãng" if self.image_api_active_mode == "official" else "Bên thứ 3")
+            return False
+        self.image_api_active_mode = mode
+        self._refresh_image_api_active_label()
+        return True
+
+    def _image_provider_changed(self, mode, value):
+        if mode == "official":
+            from src.backend.api_config_service import _OFFICIAL_IMAGE_PROVIDERS
+            profile = self.image_api_profiles[mode]
+            provider = profile["provider_ids_by_label"].get(value, "openai")
+            profile["provider_value"] = provider
+            profile["base_url"] = _OFFICIAL_IMAGE_PROVIDERS.get(provider, "")
+
+    def _toggle_image_api_profile(self, mode):
+        profile = self.image_api_profiles[mode]
+        expanded = not self.image_api_section_open[mode]
+        self.image_api_section_open[mode] = expanded
+        if expanded:
+            profile["panel"].pack(fill="x", padx=16, pady=(0, 4), after=profile["toggle"])
+        else:
+            profile["panel"].pack_forget()
+        profile["toggle"].configure(text=("－ " if expanded else "＋ ") + profile["title"])
+
+    def _toggle_image_api_key_visibility(self, mode):
+        profile = self.image_api_profiles[mode]
+        visible = not profile["secret_visible"]
+        profile["secret_visible"] = visible
+        profile["secret_entry"].configure(show="" if visible else "•")
+        controls = profile["panel"].winfo_children()
+        for widget in controls:
+            if getattr(widget, "_image_api_visibility_control", False):
+                widget.configure(text="Ẩn API Key" if visible else "Hiện API Key")
+                break
+
+    def _save_image_api_profile(self, mode):
+        profile = self.image_api_profiles[mode]
+        base_url = profile.get("base_url_entry")
+        provider = profile["provider_var"].get()
+        if mode == "official":
+            provider = profile["provider_ids_by_label"].get(provider, "openai")
+        else:
+            provider = {
+                "OpenAI-compatible images": "openai_compatible",
+                "Custom endpoint": "custom_endpoint",
+            }.get(provider, provider)
+        result = self.controller.save_image_api_settings(
+            mode, provider=provider,
+            base_url=base_url.get() if base_url else "",
+            api_key=profile["secret_entry"].get(), model=profile["model_entry"].get(),
+            aspect_ratio=profile["ratio_var"].get(),
+            size=profile["size_entry"].get() if profile.get("size_entry") else "",
+        )
+        if result.get("ok"):
+            profile["secret_entry"].delete(0, "end")
+            self.image_api_mode_var.set("Chính hãng" if mode == "official" else "Bên thứ 3")
+            self.controller.select_image_api_mode(mode)
+            self.image_api_active_mode = mode
+            self._refresh_image_api_active_label()
+            self.image_api_status.configure(text="Đã lưu an toàn · API key được giữ ẩn", text_color="#36a269")
+        else:
+            self.image_api_status.configure(text=result.get("error", "Không lưu được cấu hình API ảnh."), text_color="#d34b52")
+        return result
+
+    def _check_image_api_profile(self, mode):
+        profile = self.image_api_profiles[mode]
+        base_url = profile.get("base_url_entry")
+        key_value = profile["secret_entry"].get()
+        if not key_value:
+            key_value = self.controller.image_api_configs.get(mode, {}).get("api_key_ref", "")
+        provider = profile["provider_var"].get()
+        if mode == "official":
+            provider = profile["provider_ids_by_label"].get(provider, "openai")
+        else:
+            provider = {
+                "OpenAI-compatible images": "openai_compatible",
+                "Custom endpoint": "custom_endpoint",
+            }.get(provider, provider)
+        result = check_image_api_connection(
+            mode, provider=provider,
+            base_url=base_url.get() if base_url else "", api_key=key_value,
+        )
+        self.image_api_status.configure(
+            text="Kết nối API ảnh thành công." if result.get("ok") else result.get("error", "Không kết nối được API ảnh."),
+            text_color="#36a269" if result.get("ok") else "#d34b52",
+        )
+        return result
+
     def _render_aux_api_setup(self, parent):
         self._label(parent, "Setup API · MXH (tuỳ chọn)")
         self.aux_api_status = ctk.CTkLabel(parent, text="Cấu hình được lưu riêng theo từng thành phần.", text_color=self.colors["muted"])
         self.aux_api_status.pack(anchor="w", padx=16, pady=(0, 3))
-        if IMAGE_AGENT_UI_ENABLED:
-            self.image_api_url = ctk.CTkEntry(parent, placeholder_text="URL API hình ảnh GenAI"); self.image_api_url.pack(fill="x", padx=16, pady=2)
-            self.image_api_model = ctk.CTkEntry(parent, placeholder_text="Model hình ảnh"); self.image_api_model.pack(fill="x", padx=16, pady=2)
-            self.image_api_secret = ctk.CTkEntry(parent, placeholder_text="Secret ref hình ảnh (env:... / secretstore:...)", show="•"); self.image_api_secret.pack(fill="x", padx=16, pady=2)
-            ctk.CTkButton(parent, text="Lưu API hình ảnh", command=lambda: self._save_aux_api("image")).pack(anchor="w", padx=16, pady=2)
         self.social_api_url = ctk.CTkEntry(parent, placeholder_text="URL API MXH / đăng bài (tuỳ chọn)"); self.social_api_url.pack(fill="x", padx=16, pady=2)
         self.social_api_model = ctk.CTkEntry(parent, placeholder_text="Model / phiên bản API MXH"); self.social_api_model.pack(fill="x", padx=16, pady=2)
         self.social_api_secret = ctk.CTkEntry(parent, placeholder_text="Secret ref MXH (env:... / secretstore:...)", show="•"); self.social_api_secret.pack(fill="x", padx=16, pady=2)
@@ -3043,11 +3770,9 @@ class VideDesktopApp:
         return result
 
     def _render_model_picker(self, parent):
-        self._label(parent, "Viết kịch bản (LLM)")
         self.model_type_var = ctk.StringVar(value=self.controller.model_type)
         if self.controller.model_type == "third_party_gateway" and not self.controller.api_section:
-            self.controller.model_type = "official"
-            self.model_type_var.set("official")
+            self.model_type_var.set("third_party_gateway")
         self.official_toggle = ctk.CTkButton(parent, text="＋ API chính hãng", anchor="w", command=lambda: self._toggle_api_section("official"))
         self.official_toggle.pack(fill="x", padx=14, pady=(4, 2))
         self.official_panel = ctk.CTkFrame(parent, fg_color=self.colors["soft"], corner_radius=10)
@@ -3103,7 +3828,13 @@ class VideDesktopApp:
         gateway_status_text = "Đã cấu hình; secret được giữ an toàn." if self.controller.gateway_configured else ""
         gateway_status_color = "#36a269" if self.controller.gateway_configured else self.colors["muted"]
         self.gateway_status = ctk.CTkLabel(self.gateway, text=gateway_status_text, text_color=gateway_status_color); self.gateway_status.pack(anchor="w", padx=8, pady=(0, 7))
-        self._apply_api_section()
+        if self.controller.api_section is not None:
+            self._apply_api_section()
+        else:
+            self.official_panel.pack_forget()
+            self.gateway.pack_forget()
+            self.official_toggle.configure(text="＋ API chính hãng")
+            self.gateway_toggle.configure(text="＋ API bên thứ 3")
 
     def _render_official_fields(self, parent):
         self._label(parent, "Bước 1: chọn LLM")
@@ -3492,6 +4223,7 @@ class VideDesktopApp:
             self.gateway.pack(fill="x", padx=14, pady=(0, 5), after=self.gateway_toggle)
         self.official_toggle.configure(text=("－ " if self.controller.api_section == "official" else "＋ ") + "API chính hãng")
         self.gateway_toggle.configure(text=("－ " if self.controller.api_section == "gateway" else "＋ ") + "API bên thứ 3")
+        self._refresh_script_api_active_label()
         if hasattr(self, "page") and hasattr(self.page, "update_idletasks"):
             self.page.update_idletasks()
 
@@ -3899,7 +4631,8 @@ class VideDesktopApp:
                 if hasattr(self, "render_selected_button"):
                     self.render_selected_button.configure(state="normal")
                 if hasattr(self, "approve_preview_button"):
-                    self.approve_preview_button.configure(state="disabled", text="Chốt giọng & render phần còn lại")
+                    self.approve_preview_button.configure(text="Chốt giọng & render phần còn lại")
+                self._sync_approve_preview_button(reason="Kịch bản vừa thay đổi; hãy tạo preview giọng mới.")
                 if hasattr(self, "preview_label"):
                     self.preview_label.configure(text="Kịch bản đã tạo · chưa xuất voice preview.")
                 if hasattr(self, "voice"):
@@ -4345,6 +5078,229 @@ class VideDesktopApp:
             else:
                 self.controller.vieneu_model = model or "vieneu-tts"
                 self.controller.tts_model = self.controller.vieneu_model
+
+    def _chapter_group_mode_changed(self, mode):
+        """Switch the group input between automatic batch size and manual chapters."""
+        manual = str(mode).strip() == "Chọn thủ công"
+        placeholder = (
+            "Chương, khoảng · ví dụ 1-2, 4"
+            if manual else "Kích thước lô · trống = tất cả"
+        )
+        if hasattr(self, "chapter_group_input"):
+            self.chapter_group_input.configure(placeholder_text=placeholder)
+        if hasattr(self, "chapter_group_status_label"):
+            self.chapter_group_status_label.configure(
+                text=(
+                    "Chọn thủ công: nhập số hoặc khoảng, ví dụ 1-2, 4."
+                    if manual else
+                    "Tự chia lô: để trống sẽ ghép toàn bộ chương có kịch bản."
+                ),
+                text_color=self.colors["muted"],
+            )
+        return True
+
+    def _chapter_group_inputs(self):
+        """Parse the group controls and return only groups with saved scripts."""
+        total = self._configured_chapter_count()
+        available = [
+            item["chapter_index"]
+            for item in self.controller.chapter_selector_items(total)
+            if str(item["chapter"].get("script_text") or "").strip()
+        ]
+        if not available:
+            raise ValueError("Chưa có chương nào có kịch bản để render.")
+        available_set = set(available)
+        raw = self.chapter_group_input.get().strip() if hasattr(self, "chapter_group_input") else ""
+        mode = self.chapter_group_mode_var.get() if hasattr(self, "chapter_group_mode_var") else "Tự chia lô"
+        if mode == "Chọn thủ công":
+            chosen = parse_manual_chapter_selection(raw, total)
+            if not chosen:
+                raise ValueError("Hãy nhập ít nhất một chương hoặc khoảng chương.")
+            missing = [number for number in chosen if number not in available_set]
+            if missing:
+                raise ValueError(
+                    "Chương chưa có kịch bản: " + ", ".join(str(number) for number in missing) + "."
+                )
+            groups = [chosen]
+        else:
+            parsed_groups = parse_auto_chapter_batches(raw, total)
+            groups = [
+                [number for number in group if number in available_set]
+                for group in parsed_groups
+            ]
+            groups = [group for group in groups if group]
+        if not groups:
+            raise ValueError("Không có nhóm chương hợp lệ để render.")
+        return groups
+
+    @staticmethod
+    def _chapter_group_label(group):
+        return ", ".join(str(number) for number in group)
+
+    def _render_chapter_groups(self):
+        """Render each parsed group serially, then combine that group's audio."""
+        try:
+            self._capture_render_settings()
+            groups = self._chapter_group_inputs()
+        except (TypeError, ValueError) as exc:
+            message = str(exc)
+            if hasattr(self, "chapter_group_status_label"):
+                self.chapter_group_status_label.configure(text=message, text_color="#d34b52")
+            if hasattr(self, "_log"):
+                self._log("ERROR", message)
+            return {"ok": False, "error": message}
+
+        root = getattr(self, "root", None)
+        if root is None or not hasattr(root, "after"):
+            try:
+                results = []
+                for position, group in enumerate(groups, start=1):
+                    result = self.controller.render_chapters(
+                        chapter_indices=group, combine=True, skip_rendered=True,
+                    )
+                    results.append(result)
+                return {"ok": all(result.get("ok", False) for result in results), "groups": results}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        if getattr(self, "_batch_running", False):
+            message = "Một batch render đang chạy."
+            self.chapter_group_status_label.configure(text=message, text_color="#d34b52")
+            return {"ok": False, "error": message}
+
+        stop_event = getattr(self.controller, "_stop_chapter_batch", None)
+        if stop_event is not None and hasattr(stop_event, "clear"):
+            stop_event.clear()
+        self._batch_running = True
+        self.batch_progress_frame.pack(fill="x", padx=10, pady=(0, 8))
+        self.batch_progress_bar.set(0)
+        self.batch_status_label.configure(text=f"Đang chuẩn bị 1/{len(groups)} nhóm…", text_color=self.colors["muted"])
+        self.chapter_group_status_label.configure(
+            text=f"Đã nhận {len(groups)} nhóm: " + " · ".join(
+                f"[{self._chapter_group_label(group)}]" for group in groups
+            ),
+            text_color=self.colors["muted"],
+        )
+        self.stop_batch_button.configure(state="normal")
+        self.stop_batch_button.pack(side="right", padx=(8, 0))
+        self.render_chapter_groups_button.configure(state="disabled")
+        for name in (
+            "render_all_chapters_button", "multi_select_button", "render_selected_button",
+            "generate_all_scripts_button",
+        ):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.configure(state="disabled")
+
+        def post_to_ui(callback):
+            root.after(0, callback)
+
+        def update_group_progress(group_position, group, event):
+            state = event.get("state")
+            chapter_no = event.get("chapter_index")
+            total = max(1, int(event.get("total", len(group))))
+            position = int(event.get("position", 0))
+            completed = int(event.get("completed", 0))
+            skipped = int(event.get("skipped", 0))
+            errors = int(event.get("errors", 0))
+            if state == "running":
+                detail = f"Đang render Chương {chapter_no}"
+            elif state == "skipped":
+                detail = f"Bỏ qua Chương {chapter_no} (đã có audio)"
+            else:
+                detail = f"Xong Chương {chapter_no}" if not event.get("error") else f"Lỗi Chương {chapter_no}: {event['error']}"
+            status = (
+                f"Nhóm {group_position}/{len(groups)} [{self._chapter_group_label(group)}] · {detail} · "
+                f"{position}/{total} (xong {completed}, bỏ qua {skipped}, lỗi {errors})"
+            )
+            color = "#d34b52" if event.get("error") else self.colors["muted"]
+            post_to_ui(lambda text=status, text_color=color: (
+                self.batch_status_label.configure(text=text, text_color=text_color),
+                self.chapter_group_status_label.configure(text=text, text_color=text_color),
+            ))
+
+        def finish(group_results, error=None, stopped=False):
+            results = [result for _position, _group, result in group_results]
+            try:
+                if error:
+                    status = f"Render nhóm thất bại: {error}"
+                    color = "#d34b52"
+                    if hasattr(self, "_log"):
+                        self._log("ERROR", status)
+                else:
+                    stopped = stopped or any(result.get("stopped") for result in results)
+                    errors = [error for result in results for error in result.get("errors", [])]
+                    exported = [
+                        (position, group, str(result["combined_audio_path"]))
+                        for position, group, result in group_results
+                        if result.get("combined_audio_path")
+                    ]
+                    if stopped:
+                        status = f"Đã dừng sau {len(results)}/{len(groups)} nhóm."
+                        color = "#b87919"
+                    elif errors:
+                        status = f"Hoàn tất một phần: {len(results)} nhóm, {len(errors)} lỗi."
+                        color = "#d34b52"
+                    else:
+                        status = f"Hoàn tất {len(results)}/{len(groups)} nhóm."
+                        color = "#36a269"
+                    if exported:
+                        status += " File ghép: " + "; ".join(path for _position, _group, path in exported)
+                    if hasattr(self, "_log"):
+                        self._log("WARN" if stopped else "ERROR" if errors else "INFO", status)
+                        for position, group, path in exported:
+                            self._log(
+                                "INFO",
+                                f"Nhóm {position} [{self._chapter_group_label(group)}] đã xuất MP3: {path}",
+                            )
+                self.batch_status_label.configure(text=status, text_color=color)
+                self.chapter_group_status_label.configure(text=status, text_color=color)
+                if not error and not stopped and not any(result.get("errors") for result in results):
+                    self.batch_progress_bar.set(1)
+            finally:
+                self._reset_stop_ui(status if "status" in locals() else "Đã dừng.", force_status=False)
+                for name in (
+                    "render_all_chapters_button", "multi_select_button", "render_selected_button",
+                    "generate_all_scripts_button", "render_chapter_groups_button",
+                ):
+                    widget = getattr(self, name, None)
+                    if widget is not None:
+                        widget.configure(state="normal")
+                self._refresh_chapter_selector()
+
+        def worker():
+            group_results = []
+            error = None
+            stopped = False
+            try:
+                for position, group in enumerate(groups, start=1):
+                    if self.controller._stop_chapter_batch.is_set():
+                        stopped = True
+                        break
+                    group_label = self._chapter_group_label(group)
+                    post_to_ui(lambda pos=position, label=group_label: self.chapter_group_status_label.configure(
+                        text=f"Đang chạy nhóm {pos}/{len(groups)}: Chương {label}", text_color=self.colors["muted"]
+                    ))
+                    callback = lambda event, pos=position, selected_group=group: update_group_progress(pos, selected_group, event)
+                    result = self.controller.render_chapters(
+                        chapter_indices=group,
+                        combine=True,
+                        skip_rendered=True,
+                        progress_callback=callback,
+                    )
+                    group_results.append((position, group, result))
+                    if result.get("stopped"):
+                        stopped = True
+                    if result.get("stopped") or result.get("errors"):
+                        break
+                    post_to_ui(lambda pos=position: self.batch_progress_bar.set(pos / len(groups)))
+            except Exception as exc:
+                error = str(exc)
+            finally:
+                post_to_ui(lambda: finish(group_results, error, stopped))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True, "mode": "async_started", "groups": groups}
 
     def _render_selected_chapter(self):
         self._capture_render_settings()
@@ -4907,15 +5863,24 @@ class VideDesktopApp:
             self.controller.vieneu_preset = "" if selected == "Không hậu kỳ" else selected
         if hasattr(self, "tts_language"):
             self.controller.tts_language = self.tts_language.get().rsplit("·", 1)[-1].strip()
+        self._log("INFO", f"Tạo voice preview: mode={self.controller.tts_mode}, model={self.controller.tts_model or 'default'}, url={self.controller.tts_url or 'http://localhost:8000'}.")
+        if hasattr(self, "approve_preview_button"):
+            self.approve_preview_button.configure(state="disabled")
+            self._sync_approve_preview_button(rendering=True)
         try:
             result = self.controller.preview_voice()
+            self._log("INFO", f"Voice preview hoàn tất: {result.get('audio_path', '')}; remainder_chars={len(self.controller.preview_remainder_text)}.")
         except Exception as exc:
+            self._log("ERROR", f"Tạo voice preview thất bại: {exc}")
             self.config_test_status.configure(text=str(exc), text_color="#d34b52")
             self.preview_label.configure(text=str(exc))
             if hasattr(self, "render_selected_button"):
                 self.render_selected_button.configure(state="normal")
             self._update_step_labels()
+            self._sync_approve_preview_button(reason="Tạo preview thất bại; xem Logs hoặc thử lại.")
             return {"ok": False, "error": str(exc)}
+        finally:
+            self._sync_approve_preview_button(reason="Chưa có file preview hợp lệ; hãy tạo preview rồi thử lại.")
         self._update_step_labels()
         if self.controller.tts_mode == "vieneu":
             sent_map = result.get("voice_map_sent", {})
@@ -4924,18 +5889,20 @@ class VideDesktopApp:
         else:
             self.config_test_status.configure(text="Nghe preview rồi chọn ‘Chốt giọng & render phần còn lại’.", text_color="#36a269")
         self.preview_label.configure(text=f"Preview sẵn sàng · khoảng 27–30 giây · {Path(result['audio_path']).name}")
-        if hasattr(self, "approve_preview_button"):
-            self.approve_preview_button.configure(state="normal")
+        self._sync_approve_preview_button()
         if hasattr(self, "render_selected_button"):
             self.render_selected_button.configure(state="normal")
         return {"ok": True, "result": result}
 
     def _approve_voice_preview(self):
         if not self.controller.preview_audio_path:
-            self.config_test_status.configure(text="Hãy tạo preview giọng trước.", text_color="#d34b52")
-            return {"ok": False}
+            message = "Hãy tạo preview giọng trước."
+            self._log("WARN", f"Chốt preview bị chặn: {message}")
+            self.config_test_status.configure(text=message, text_color="#d34b52")
+            return {"ok": False, "error": message}
         selected_mode = {"VieNeu-TTS (Local API)": "vieneu", "gTTS (qua Internet)": "gtts", "Endpoint riêng /audio/speech": "custom"}.get(self.tts_mode.get(), self.controller.tts_mode)
         if self.controller.preview_tts_mode and selected_mode != self.controller.preview_tts_mode:
+            self._log("WARN", "Chốt preview bị chặn: nguồn TTS đổi sau khi tạo preview.")
             self.config_test_status.configure(text="Nguồn TTS đã đổi; hãy tạo preview mới trước khi duyệt.", text_color="#d34b52")
             self.approve_preview_button.configure(state="normal", text="Tạo preview mới")
             return {"ok": False, "error": "Nguồn TTS đã đổi sau preview."}
@@ -4952,6 +5919,7 @@ class VideDesktopApp:
         selected_preset = "" if self.vieneu_preset_var.get() == "Không hậu kỳ" else self.vieneu_preset_var.get()
         if self.controller.preview_voice_signature and (selected_language != self.controller.preview_voice_signature.get("language")
                 or selected_preset != self.controller.preview_voice_signature.get("postprocess_preset")):
+            self._log("WARN", "Chốt preview bị chặn: ngôn ngữ hoặc preset đã đổi sau khi tạo preview.")
             self.config_test_status.configure(text="Ngôn ngữ hoặc preset đã đổi; hãy tạo preview mới trước khi duyệt.", text_color="#d34b52")
             self.approve_preview_button.configure(state="normal", text="Tạo preview mới")
             return {"ok": False, "error": "Cấu hình voice đã đổi sau preview."}
@@ -4969,20 +5937,31 @@ class VideDesktopApp:
             self.controller.tts_model = self.controller.tts_custom_model
             self.controller.tts_custom_url = entered_url or self.controller.tts_custom_url
             self.controller.tts_url = self.controller.tts_custom_url
-        self.controller.vieneu_voice_map = {key: pair[0].get() for key, pair in self.vieneu_voice_menus.items()}
+        self.controller.voice_gender = self.voice.get() if hasattr(self, "voice") else self.controller.voice_gender
+        self.controller.vieneu_voice_map = {
+            role: variables[0].get().strip()
+            for role, variables in getattr(self, "vieneu_voice_menus", {}).items()
+            if variables[0].get().strip() and variables[0].get() != "(chưa có giọng)"
+        }
         self.controller.vieneu_preset = selected_preset
+        self._log("INFO", f"Chốt preview: mode={self.controller.tts_mode}, model={self.controller.tts_model or 'default'}, remainder_chars={len(self.controller.preview_remainder_text)}; bắt đầu render.")
         self.approve_preview_button.configure(state="disabled", text="Đang render phần còn lại…")
         try:
             result = self.controller.approve_voice_preview()
+            self._log("INFO", f"Chốt preview: render hoàn tất ({result.get('audio_path', '')}).")
             self.config_test_status.configure(text="Bước 2 hoàn tất: toàn bộ voice đã render.", text_color="#36a269")
             self.preview_label.configure(text=f"Voice hoàn chỉnh · {result.get('duration_seconds', '—')} giây · Sẵn sàng phát")
             self.approve_preview_button.configure(text="Đã chốt giọng")
             return {"ok": True, "result": result}
         except Exception as exc:
-            self.config_test_status.configure(text=str(exc), text_color="#d34b52")
+            self._log("ERROR", f"Chốt preview thất bại: {exc}")
+            self.config_test_status.configure(text=f"Render phần còn lại thất bại: {exc}", text_color="#d34b52")
+            self.preview_label.configure(text=f"Render phần còn lại thất bại: {exc}")
             self.approve_preview_button.configure(state="normal", text="Thử render phần còn lại")
             self._update_step_labels()
             return {"ok": False, "error": str(exc)}
+        finally:
+            self._sync_approve_preview_button(reason="Render thất bại; preview còn dùng được để thử lại.")
 
     def _update_step_labels(self):
         if hasattr(self, "script_step_label"):

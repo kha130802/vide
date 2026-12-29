@@ -39,6 +39,42 @@ class _TimeoutSSEStream(_SSEStream):
         self.closed = True
 
 
+def test_http_error_includes_redacted_body_excerpt():
+    error = llm_transport.LLMHTTPError(403, '{"message":"blocked Bearer secret-token"}')
+    assert "HTTP 403" in str(error)
+    assert "blocked" in str(error)
+    assert "secret-token" not in str(error)
+    assert "Bearer [redacted]" in str(error)
+
+
+def test_json_and_sse_requests_include_user_agent(monkeypatch):
+    seen = []
+
+    class Response:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def read(self): return b'{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'
+
+    def open_request(request, **_kwargs):
+        seen.append(request.get_header("User-agent"))
+        if len(seen) == 2:
+            raise urllib.error.HTTPError("https://example", 403, "blocked", {}, io.BytesIO(b"blocked"))
+        return Response()
+
+    monkeypatch.setattr(llm_transport, "_open_request", open_request)
+    json_result = llm_transport.request_json("https://example/v1", {}, {}, retries=0)
+    assert json_result["choices"][0]["message"]["content"] == "ok"
+    with pytest.raises(llm_transport.LLMHTTPError):
+        llm_transport.request_text(
+            "https://example/v1/chat/completions", {"model": "m"}, {},
+            protocol="openai_chat_completions", retries=0,
+        )
+    assert len(seen) == 2
+    assert all(value and value.startswith("Mozilla/5.0") for value in seen)
+
+
 def test_high_effort_timeout_default_is_600_seconds():
     from src.backend.audio_generation_service import effective_llm_timeouts
 

@@ -23,7 +23,7 @@ Quay lại [CODEBASE_MAP.md](../CODEBASE_MAP.md). Chỉ đọc lát cắt dòng 
 
 ## 3. Hàm trung tâm `generate_audio_preview` (L593–L1200+)
 - **Bước 1 (`_step="script"` hoặc `"all"`):** L632–L1170+
-  - Chương nối tiếp được sub-agent rà soát; chỉ lỗi continuity cứng mới FAIL, góp ý văn phong là WARN; khi PASS lấy `memory_updates` từ JSON review để cập nhật `story_bible.json` atomic (dữ liệu thiếu/sai schema chỉ cảnh báo); khi FAIL giữ failure/rewrite_instruction vào prompt viết lại, tối đa 1 lần viết lại, lưu draft bị loại riêng và trả lý do rõ; batch stop được kiểm tra giữa các lượt.
+  - Chương nối tiếp có prompt phân tách hook tham khảo và cấm tiêu đề/lặp đoạn nối; `clean_chapter_transition` bỏ tiêu đề đầu và câu lặp trước khi validate/ghi draft. Sub-agent rà soát continuity; khi PASS lấy `memory_updates` cập nhật Story Bible atomic; khi FAIL tối đa 1 lần viết lại.
   - Dựng prompt với `CRAFT_RULES`, `PACING_MODES_RULES`, `ANTI_SLOP_RULES`, `VOICE_SAMPLE`, `genre_profile`, `active_arc`, `resolved_arcs`, `creative_guidance`.
   - **Bẫy Ending (L652–L666):** Chỉ `ending == "good ending"` có `ending_rules` riêng (chương cuối cấm twist/cliffhanger mới; chưa phải chương cuối cấm khép sớm). `Bad Ending` / `Open Ending` chỉ nằm trong JSON `writer_request`.
   - **Bẫy `Phân vai` vs `Không phân vai` (L678–L681):** `single_voice` yêu cầu plain text không thẻ vai; `multi` yêu cầu mỗi đoạn mở đầu bằng `[narrator]`/`[nam]`/`[hanh]`.

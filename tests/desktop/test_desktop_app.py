@@ -850,7 +850,7 @@ def test_legacy_official_models_are_removed_when_loading_saved_config(tmp_path):
 
 def test_api_sections_collapse_exclusively_and_gateway_fields_stay_in_api_cluster():
     controller = DesktopAppController()
-    assert controller.api_section in (None, "gateway")
+    assert controller.api_section is None
     assert controller.select_api_section("official") == "official"
     # Selecting an already-current/default choice remains expanded.
     assert controller.select_api_section("official") == "official"
@@ -868,11 +868,16 @@ def test_api_sections_collapse_exclusively_and_gateway_fields_stay_in_api_cluste
     assert "self.tts_url_entry =" in settings_body and "self.vieneu_secret_entry =" in settings_body
     assert "Hậu kỳ âm thanh (FFmpeg preset)" in settings_body
     assert "Chốt giọng & render phần còn lại" in settings_body
-    assert 'self._label(parent, "Viết kịch bản (LLM)")' in model_cluster
+    assert 'self._label(parent, "Viết kịch bản (LLM)")' not in model_cluster
     assert all(token in model_cluster for token in ("self.url =", "self.model_name =", "self.secret_ref =", 'text="Lưu API bên thứ 3"'))
     assert "self.gateway.pack" not in settings_body
     assert 'after=self.official_toggle' in model_cluster
     assert 'after=self.gateway_toggle' in model_cluster
+    assert 'self._render_script_api_section(right)' in settings_body
+    assert 'self._render_image_api_section(right)' in settings_body
+    assert 'self._render_visual_generation_panel(body)' in settings_body
+    assert "def _start_visual_image_generation(self):" in source
+    assert "def _start_static_video_render(self):" in source
 
 
 def test_api_click_handlers_expand_panels_even_when_selection_matches_default():
@@ -1128,6 +1133,46 @@ def test_account_profiles_persist_between_controller_sessions(tmp_path, monkeypa
     assert "Studio Renamed" in reopened.account_names
     reopened.rename_account("Studio Renamed", "Studio Final")
     assert DesktopAppController(account_config_path=tmp_path / "accounts.json").account_name == "Studio Final"
+
+
+def test_save_mirror_writes_utf8_chapter_and_voice_files(tmp_path, monkeypatch):
+    import src.frontend.app as frontend_module
+
+    save_root = tmp_path / "save"
+    monkeypatch.setattr(frontend_module, "get_save_root", lambda: save_root)
+    controller = DesktopAppController(draft_path=tmp_path / "runtime" / "chapters.json",
+                                     audio_preferences_path=tmp_path / "audio.json")
+    controller.project_id = "du-an/việt"
+    controller.chapters = [{"chapter_index": 2, "script_text": "", "audio_path": ""}]
+    controller.selected_chapter_index = 0
+    controller.selected_chapter_number = 2
+    controller.generated_script_text = "Tiếng Việt — chương hai."
+    controller._persist_script_draft()
+
+    chapter_copy = save_root / "du-an_vi_t" / "chapters" / "chuong_02.txt"
+    assert chapter_copy.read_text(encoding="utf-8") == "Tiếng Việt — chương hai."
+
+    rendered_voice = tmp_path / "voice.mp3"
+    rendered_voice.write_bytes(b"voice-bytes")
+    voice_copy = controller._mirror_voice_file(rendered_voice, 2)
+    assert voice_copy == save_root / "du-an_vi_t" / "voice" / "chuong_02.mp3"
+    assert voice_copy.read_bytes() == b"voice-bytes"
+
+
+def test_atomic_mirror_failure_keeps_previous_file(tmp_path, monkeypatch):
+    from src.frontend.app import DesktopAppController
+
+    destination = tmp_path / "existing.txt"
+    destination.write_bytes(b"old-content")
+
+    def fail_replace(_temporary, _target):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        DesktopAppController._atomic_mirror_write(destination, "new-content".encode("utf-8"))
+    assert destination.read_bytes() == b"old-content"
+    assert not list(tmp_path.glob(".existing.txt.*.tmp"))
 
 
 def test_script_chapters_persist_and_render_without_deleting_prior_audio(tmp_path):
@@ -1899,6 +1944,13 @@ def test_preview_voice_uses_sentence_boundary_and_waits_for_explicit_approval(tm
     assert not controller.voice_preview_approved
     draft_on_disk = json.loads((tmp_path / "draft.json").read_text(encoding="utf-8"))
     assert draft_on_disk["script_text"] == controller.generated_script_text
+    assert draft_on_disk["preview_audio_path"] == str(preview_file.resolve())
+    assert draft_on_disk["preview_remainder_text"] == controller.preview_remainder_text
+    reopened_preview = DesktopAppController(draft_path=tmp_path / "draft.json")
+    assert reopened_preview.preview_audio_path == str(preview_file.resolve())
+    assert reopened_preview.preview_tts_mode == controller.preview_tts_mode
+    assert reopened_preview.preview_voice_signature == controller.preview_voice_signature
+    assert reopened_preview.preview_remainder_text == controller.preview_remainder_text
     final = controller.approve_voice_preview(service=service, output_dir=tmp_path)
     assert final["ok"] and controller.voice_preview_approved
     assert len(calls) == 2
@@ -1934,6 +1986,36 @@ def test_tts_postprocess_is_shared_by_all_three_provider_modes(monkeypatch, tmp_
             tts_config={**tts, "postprocess_preset": "warm_story"}, output_dir=tmp_path)
         assert result["ok"]
     assert [preset for _path, preset in calls] == ["warm_story"] * 3
+
+
+def test_audio_postprocess_builds_exact_filters_and_keeps_loudnorm_last(monkeypatch, tmp_path):
+    from src.backend.audio_generation_service import _apply_audio_postprocess
+
+    expected = {
+        "warm": "equalizer=f=180:t=q:w=1:g=4,equalizer=f=3500:t=q:w=1.5:g=-2,"
+                "acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120,"
+                "loudnorm=I=-16:TP=-1.5:LRA=11",
+        "dark": "equalizer=f=130:t=q:w=1:g=4.5,treble=g=-5:f=4000,"
+                "aecho=0.8:0.7:45:0.12,atempo=0.95,loudnorm=I=-16:TP=-1.5:LRA=11",
+    }
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        Path(command[-1]).write_bytes(b"processed-audio")
+        return subprocess.CompletedProcess(command, 0, stderr="")
+
+    monkeypatch.setattr("src.backend.audio_generation_service.shutil.which", lambda _name: "ffmpeg")
+    monkeypatch.setattr("src.backend.audio_generation_service.subprocess.run", run)
+    for preset, filter_chain in expected.items():
+        source = tmp_path / f"{preset}.mp3"
+        source.write_bytes(b"raw-audio")
+        _apply_audio_postprocess(source, preset)
+        command = commands[-1]
+        assert command[command.index("-af") + 1] == filter_chain
+        assert filter_chain.split(",")[-1] == "loudnorm=I=-16:TP=-1.5:LRA=11"
+        assert source.read_bytes() == b"processed-audio"
+    assert len(commands) == len(expected)
 
 
 def test_ffmpeg_audio_presets_run_and_change_audio_output(tmp_path):
@@ -2629,6 +2711,8 @@ def test_audio_setup_api_and_voice_preferences_persist_safely(tmp_path, monkeypa
     first = controller.save_official_api("env:WRITER_TEST", config_path=api_path)
     assert first["ok"]
     assert controller.save_aux_api("image", url="https://image.example/v1", model="image-safe", secret_ref="env:IMAGE_TEST", config_path=api_path)["ok"]
+    assert controller.image_api_configs["third_party"]["model"] == "image-safe"
+    assert controller.image_api_configs["active_mode"] == "third_party"
     assert controller.save_aux_api("social", url="https://social.example/v1", model="social-safe", secret_ref="env:SOCIAL_TEST", config_path=api_path)["ok"]
     # TTS writes to the same API file without replacing any previously saved provider.
     tts = save_api_provider({"provider_id": "desktop_tts_custom", "display_name": "TTS", "vendor": "custom_tts",
@@ -2638,7 +2722,13 @@ def test_audio_setup_api_and_voice_preferences_persist_safely(tmp_path, monkeypa
         "priority": 1, "enabled": True}, config_path=api_path)
     assert tts["ok"]
     ids = {item["provider_id"] for item in json.loads(api_path.read_text(encoding="utf-8"))["providers"]}
-    assert {"official_anthropic", "desktop_image_genai", "desktop_social_api", "desktop_tts_custom"} <= ids
+    assert {"official_anthropic", "desktop_social_api", "desktop_tts_custom"} <= ids
+    assert "desktop_image_genai" not in ids
+    image_configs = __import__("src.backend.api_config_service", fromlist=["load_image_api_configs"]).load_image_api_configs(config_path=api_path)
+    assert image_configs["active_mode"] == "third_party"
+    assert image_configs["third_party"]["api_key_ref"] == "env:IMAGE_TEST"
+    assert image_configs["third_party"]["model"] == "image-safe"
+    assert (tmp_path / "image_api_config.json").exists()
 
     controller.save_audio_preferences(voice="Nam", language="en", mode="gtts")
     reopened = DesktopAppController(api_config_path=api_path, audio_preferences_path=preferences)
@@ -2653,17 +2743,25 @@ def test_audio_setup_api_and_voice_preferences_persist_safely(tmp_path, monkeypa
     assert '"VieNeu-TTS sẵn sàng · http://localhost:8000" if self.controller.tts_mode == "vieneu"' in source
     settings = source[source.index("def _settings(self):"):source.index("def _render_model_picker(self, parent):")]
     api_and_voice = source[source.index("def _render_aux_api_setup(self, parent):"):source.index("def _render_official_fields(self, parent):")]
-    for label in ("Viết kịch bản (LLM)", "Voice / TTS", "Setup API", "Lưu API hình ảnh", "Lưu API MXH", "Phân vai VieNeu-TTS"):
+    for label in ("Voice / TTS", "Setup API", "Lưu API MXH", "Phân vai VieNeu-TTS"):
         assert label in settings + api_and_voice
+    assert '"API kịch bản (LLM)"' in source and '"API ảnh"' in source
+    assert 'values=["OpenAI", "Fal.ai", "Replicate", "Gemini / Imagen"]' not in source
+    assert '"OpenAI": "openai"' in source and '"Fal.ai": "fal_ai"' in source
+    assert '"Gemini / Imagen": "gemini_imagen"' in source
+    assert 'text="Kiểm tra kết nối nhẹ"' in source
     assert 'text="Xuất voice · Bước 2"' not in settings
     assert '"Render chương đang chọn"' in settings
     assert '"Render tất cả chương"' in settings
     assert '"Chọn nhiều (0)"' in settings
     assert "self.tts_progress_bar.pack(fill=\"x\", side=\"bottom\"" in settings
     saved_text = api_path.read_text(encoding="utf-8")
-    assert "env:WRITER_TEST" in saved_text and "env:IMAGE_TEST" in saved_text
+    image_saved_text = (tmp_path / "image_api_config.json").read_text(encoding="utf-8")
+    assert "env:WRITER_TEST" in saved_text and "env:IMAGE_TEST" not in saved_text
+    assert '"api_key_ref": "env:IMAGE_TEST"' in image_saved_text
     assert "env:SOCIAL_TEST" in saved_text and "env:TTS_TEST" in saved_text
     assert "Bearer " not in saved_text and '"api_key"' not in saved_text
+    assert '"api_key"' not in image_saved_text
 
 
 def test_saved_tts_provider_can_update_url_and_model_without_reentering_secret(tmp_path, monkeypatch):
